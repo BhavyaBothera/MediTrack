@@ -108,7 +108,26 @@ export function deriveAndValidateDatabaseTarget(options?: MigrationTargetOptions
   let targetUser = 'postgres';
   let targetPassword = '';
   let targetDatabase = 'postgres';
-  let sslOption: boolean | object = options?.ssl ?? { rejectUnauthorized: false };
+
+  // TLS Security: Prefer certificate-verified TLS.
+  // Standard Supabase endpoints use valid certificates from trusted public CAs.
+  // Custom CA certificates can be provided via DB_SSL_CA.
+  // Disabling verification requires explicit DB_SSL_INSECURE_ALLOW_UNVERIFIED=true with logged warning.
+  let sslOption: boolean | object;
+  if (options?.ssl !== undefined) {
+    sslOption = options.ssl;
+  } else if (process.env.DB_SSL_CA && fs.existsSync(process.env.DB_SSL_CA)) {
+    sslOption = {
+      rejectUnauthorized: true,
+      ca: fs.readFileSync(process.env.DB_SSL_CA, 'utf-8')
+    };
+  } else if (process.env.DB_SSL_INSECURE_ALLOW_UNVERIFIED === 'true') {
+    console.warn('\n⚠️  [SECURITY WARNING] Certificate verification explicitly bypassed via DB_SSL_INSECURE_ALLOW_UNVERIFIED=true.');
+    sslOption = { rejectUnauthorized: false };
+  } else {
+    // Default: Certificate-verified TLS
+    sslOption = { rejectUnauthorized: true };
+  }
 
   // Parse connection string if provided
   const rawConnString = options?.connectionString || process.env.DATABASE_URL || '';

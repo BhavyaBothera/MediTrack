@@ -1,15 +1,155 @@
 import { env } from '../config/env';
 
+export interface SupabaseUrlValidationOptions {
+  approvedProjectRefs?: string[];
+  allowLocalDevelopment?: boolean;
+}
+
+export interface ValidatedSupabaseUrl {
+  projectRef: string;
+  validatedUrl: string;
+}
+
 /**
- * Extracts the Supabase project reference from a URL.
+ * Validates the complete SUPABASE_URL according to strict security invariants.
+ *
+ * Enforces:
+ * 1. Complete URL validation, not just first hostname segment.
+ * 2. Require HTTPS for remote Supabase connections.
+ * 3. Require exact approved Supabase hostname pattern: https://<project_ref>.supabase.co
+ * 4. Reject arbitrary domains (<ref>.attacker.com, <ref>.example.org, attacker-<ref>.supabase.co).
+ * 5. Reject URLs with embedded credentials (user:pass@...) or custom ports.
+ * 6. Reject sub-paths, query parameters, or hash fragments.
+ * 7. Validate project reference against approved test list and reject production identifiers.
+ * 8. Explicit local-development mode only if explicitly enabled in non-production.
+ */
+export function validateAndExtractSupabaseUrl(
+  supabaseUrl?: string,
+  options?: SupabaseUrlValidationOptions
+): ValidatedSupabaseUrl {
+  if (!supabaseUrl || supabaseUrl.trim() === '') {
+    throw new Error(
+      '[CONFIGURATION REJECTION] SUPABASE_URL is not configured. An explicit, valid Supabase URL is required.'
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(supabaseUrl.trim());
+  } catch {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Malformed SUPABASE_URL ("${supabaseUrl}"). Must be a valid absolute URL.`
+    );
+  }
+
+  // Reject embedded credentials
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      `[CONFIGURATION REJECTION] SUPABASE_URL must not contain embedded username or password credentials.`
+    );
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+
+  // Local development handling
+  const isLocal = ['localhost', '127.0.0.1', '::1'].includes(hostname);
+  if (isLocal) {
+    const isLocalAllowed =
+      options?.allowLocalDevelopment ||
+      (process.env.ALLOW_LOCAL_SUPABASE === 'true' &&
+        (process.env.NODE_ENV || env.NODE_ENV || '').toLowerCase() !== 'production');
+
+    if (!isLocalAllowed) {
+      throw new Error(
+        `[CONFIGURATION REJECTION] Localhost/loopback SUPABASE_URL ("${supabaseUrl}") is not permitted for remote Supabase execution. ` +
+        `Set ALLOW_LOCAL_SUPABASE=true in non-production environment if local Supabase emulator is intended.`
+      );
+    }
+
+    return {
+      projectRef: 'local-supabase',
+      validatedUrl: `${parsed.protocol}//${parsed.host}`
+    };
+  }
+
+  // Remote Supabase connections strictly require HTTPS
+  if (parsed.protocol !== 'https:') {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Insecure protocol ("${parsed.protocol}") in SUPABASE_URL ("${supabaseUrl}"). Remote Supabase connections strictly require HTTPS.`
+    );
+  }
+
+  // Reject unexpected custom ports for remote Supabase
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Unexpected port ("${parsed.port}") in SUPABASE_URL ("${supabaseUrl}"). Standard remote Supabase URLs must not specify custom ports.`
+    );
+  }
+
+  // Reject unexpected paths, query parameters, or hash fragments
+  if (parsed.pathname !== '/' && parsed.pathname !== '') {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Unexpected path ("${parsed.pathname}") in SUPABASE_URL ("${supabaseUrl}"). Remote Supabase URLs must not include sub-paths.`
+    );
+  }
+
+  if (parsed.search || parsed.hash) {
+    throw new Error(
+      `[CONFIGURATION REJECTION] SUPABASE_URL must not include query parameters or hash fragments.`
+    );
+  }
+
+  // Exact hostname pattern: <project_ref>.supabase.co
+  const match = hostname.match(/^([a-z0-9_-]+)\.supabase\.co$/);
+  if (!match) {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Invalid SUPABASE_URL hostname ("${parsed.hostname}"). Remote Supabase URLs must strictly match "https://<project_ref>.supabase.co".`
+    );
+  }
+
+  const currentProjectRef = match[1];
+
+  // Validate against production project reference
+  const productionRefs = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (productionRefs.length > 0 && productionRefs.includes(currentProjectRef.toLowerCase())) {
+    throw new Error(
+      `[CRITICAL DATABASE GUARD REJECTION] Target database "${currentProjectRef}" in SUPABASE_URL is explicitly designated as PRODUCTION.`
+    );
+  }
+
+  // Validate against approved test reference list if provided
+  const rawApprovedRefs = options?.approvedProjectRefs ||
+    (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF || '')
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+
+  if (rawApprovedRefs.length > 0 && !rawApprovedRefs.includes(currentProjectRef.toLowerCase())) {
+    throw new Error(
+      `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${rawApprovedRefs.join(', ')}]).`
+    );
+  }
+
+  return {
+    projectRef: currentProjectRef,
+    validatedUrl: `https://${currentProjectRef}.supabase.co`
+  };
+}
+
+/**
+ * Extracts and strictly validates the Supabase project reference from a URL.
  * e.g., "https://zadepztpubocvhjivlvj.supabase.co" -> "zadepztpubocvhjivlvj"
+ * Returns empty string if the URL is invalid, insecure, or fails strict validation.
  */
 export function extractProjectRef(supabaseUrl?: string): string {
   if (!supabaseUrl) return '';
   try {
-    const parsed = new URL(supabaseUrl);
-    const parts = parsed.hostname.split('.');
-    return parts[0] || '';
+    const { projectRef } = validateAndExtractSupabaseUrl(supabaseUrl);
+    return projectRef;
   } catch {
     return '';
   }
@@ -56,19 +196,12 @@ export function assertSafeExecutionEnvironment(operationName: string): void {
 
   // 3 & 4. Validate target database configuration and project reference
   const targetUrl = process.env.SUPABASE_URL || env.SUPABASE_URL;
-  if (!targetUrl || targetUrl.trim() === '') {
-    const errorMsg =
-      `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ` +
-      `SUPABASE_URL is not configured. Test and destructive operations require an explicit target database URL.`;
-    console.error(`\n🚨 ${errorMsg}\n`);
-    throw new Error(errorMsg);
-  }
-
-  const currentProjectRef = extractProjectRef(targetUrl);
-  if (!currentProjectRef) {
-    const errorMsg =
-      `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ` +
-      `Unable to extract valid project reference from SUPABASE_URL ("${targetUrl}"). Execution blocked.`;
+  let currentProjectRef: string;
+  try {
+    const validated = validateAndExtractSupabaseUrl(targetUrl);
+    currentProjectRef = validated.projectRef;
+  } catch (err: any) {
+    const errorMsg = `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ${err.message}`;
     console.error(`\n🚨 ${errorMsg}\n`);
     throw new Error(errorMsg);
   }
