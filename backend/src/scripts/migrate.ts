@@ -162,7 +162,21 @@ export function deriveAndValidateDatabaseTarget(options?: MigrationTargetOptions
     }
   }
 
-  // Validate host against approved test project
+  // Strict Hostname Validation:
+  // Remote Supabase migration runner only permits:
+  // 1. Direct Supabase hosts: db.<approved_project_ref>.supabase.co
+  // 2. Dedicated poolers: <approved_project_ref>.pooler.supabase.com
+  // 3. Supported shared poolers: aws-[a-z0-9-]+\.pooler\.supabase\.com (with project-qualified user: postgres.<approved_project_ref>)
+  // All other hosts (localhost, loopback, external domains containing project ref, or unrecognized patterns) are strictly rejected.
+
+  // Reject localhost and loopback addresses
+  const isLocal = ['localhost', '127.0.0.1', '::1'].includes(normalizedHost);
+  if (isLocal) {
+    throw new Error(
+      `[DATABASE TARGET REJECTION] Localhost/loopback host "${targetHost}" is rejected by the remote Supabase migration runner. Migrations must target the approved Supabase project.`
+    );
+  }
+
   // Case 1: Supabase direct host db.<project_ref>.supabase.co
   const directMatch = normalizedHost.match(/^db\.([a-z0-9_-]+)\.supabase\.co$/);
   if (directMatch) {
@@ -200,13 +214,10 @@ export function deriveAndValidateDatabaseTarget(options?: MigrationTargetOptions
           );
         }
       } else {
-        // Case 4: Other non-localhost host
-        const isLocal = ['localhost', '127.0.0.1', '::1'].includes(normalizedHost);
-        if (!isLocal && !normalizedHost.includes(approvedProjectRef)) {
-          throw new Error(
-            `[DATABASE TARGET MISMATCH] Connection target host "${targetHost}" does not match approved test project "${approvedProjectRef}".`
-          );
-        }
+        // Case 4: Any arbitrary external hostname or unrecognized format (even if containing approvedProjectRef) is strictly rejected
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Unrecognized or unauthorized database host "${targetHost}". Remote Supabase migration runner only permits direct Supabase hosts (db.<project_ref>.supabase.co), dedicated poolers (<project_ref>.pooler.supabase.com), or supported shared poolers (aws-*.pooler.supabase.com).`
+        );
       }
     }
   }
@@ -311,11 +322,30 @@ export async function runMigrations(
 
     if (appliedMap.has(version)) {
       const existing = appliedMap.get(version)!;
-      if (existing.checksum && existing.checksum !== checksum) {
+      const storedChecksum = (existing.checksum || '').trim().toLowerCase();
+
+      // Enforce fail-closed integrity: Check missing or empty checksum
+      if (!storedChecksum) {
+        throw new Error(
+          `[MIGRATION CHECKSUM INVALID] Migration version "${version}" (${file}) has a missing or empty checksum in schema_migrations! Historical migrations must have verifiable SHA-256 checksums.`
+        );
+      }
+
+      // Enforce fail-closed integrity: Check malformed checksum (must be exactly 64 hexadecimal characters)
+      const sha256Regex = /^[0-9a-f]{64}$/;
+      if (!sha256Regex.test(storedChecksum)) {
+        throw new Error(
+          `[MIGRATION CHECKSUM INVALID] Migration version "${version}" (${file}) has a malformed checksum "${existing.checksum}" in schema_migrations! Expected a 64-character hexadecimal SHA-256 hash.`
+        );
+      }
+
+      // Enforce fail-closed integrity: Check checksum mismatch
+      if (storedChecksum !== checksum.toLowerCase()) {
         throw new Error(
           `[MIGRATION CHECKSUM MISMATCH] Migration version "${version}" (${file}) has been modified since it was applied! Stored checksum: ${existing.checksum}, current file checksum: ${checksum}. Historical migrations must be immutable.`
         );
       }
+
       console.log(
         `[Migration] Version ${version} (${file}) already applied at ${existing.applied_at} with matching checksum (${checksum.substring(0, 12)}...). Skipping.`
       );
