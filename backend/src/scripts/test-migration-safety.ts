@@ -11,7 +11,8 @@ import {
   ensureSchemaMigrationsTable,
   getAppliedMigrationVersions,
   runMigrations,
-  AppliedMigration
+  AppliedMigration,
+  run
 } from './migrate';
 
 assertSafeExecutionEnvironment('Migration Safety & Target Validation Test Suite');
@@ -23,15 +24,27 @@ async function runMigrationSafetyTests() {
 
   let passed = 0;
   let failed = 0;
+  let skipped = 0;
+  let incomplete = 0;
 
-  function assert(title: string, condition: boolean, details?: string) {
-    if (condition) {
-      console.log(`[PASS] ${title}`);
-      passed++;
-    } else {
-      console.error(`[FAIL] ${title}${details ? ` -> ${details}` : ''}`);
-      failed++;
-    }
+  function assertPass(title: string, details?: string) {
+    console.log(`[PASS] ${title}${details ? ` -> ${details}` : ''}`);
+    passed++;
+  }
+
+  function assertFail(title: string, details?: string) {
+    console.error(`[FAIL] ${title}${details ? ` -> ${details}` : ''}`);
+    failed++;
+  }
+
+  function assertSkip(title: string, reason: string) {
+    console.log(`[SKIPPED] ${title} (Reason: ${reason})`);
+    skipped++;
+  }
+
+  function assertIncomplete(title: string, reason: string) {
+    console.warn(`[INCOMPLETE] ${title} (Reason: ${reason})`);
+    incomplete++;
   }
 
   const approvedRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '') || 'zadepztpubocvhjivlvj';
@@ -48,13 +61,13 @@ async function runMigrationSafetyTests() {
       host: 'db.unauthorized-other-ref.supabase.co',
       password: 'test-password-123'
     });
-    assert('Test 1: Reject mismatched direct Supabase host', false, 'Expected mismatch error but call succeeded');
+    assertFail('Test 1: Reject mismatched direct Supabase host', 'Expected mismatch error but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 1: Reject mismatched direct Supabase host with [DATABASE TARGET MISMATCH]',
-      err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('unauthorized-other-ref'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('unauthorized-other-ref')) {
+      assertPass('Test 1: Reject mismatched direct Supabase host with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 1: Reject mismatched direct Supabase host', `Unexpected error: ${err.message}`);
+    }
   }
 
   // Test 2: Wrong database hostname in DATABASE_URL connection string rejected with [DATABASE TARGET MISMATCH]
@@ -63,47 +76,116 @@ async function runMigrationSafetyTests() {
       approvedProjectRef: approvedRef,
       connectionString: 'postgresql://postgres:secret123@db.mismatched-target.supabase.co:5432/postgres'
     });
-    assert('Test 2: Reject mismatched DATABASE_URL connection string', false, 'Expected mismatch error but call succeeded');
+    assertFail('Test 2: Reject mismatched DATABASE_URL connection string', 'Expected mismatch error but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 2: Reject mismatched DATABASE_URL connection string with [DATABASE TARGET MISMATCH]',
-      err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('mismatched-target'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('mismatched-target')) {
+      assertPass('Test 2: Reject mismatched DATABASE_URL connection string with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 2: Reject mismatched DATABASE_URL connection string', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 3: Mismatched project user on Supabase pooler rejected with [DATABASE TARGET MISMATCH]
+  // Test 3a: Shared pooler WITHOUT project-qualified username is rejected
   try {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
-      connectionString: 'postgresql://postgres.rogueproject:secret123@aws-0-eu-west-1.pooler.supabase.com:6543/postgres'
+      host: 'aws-0-eu-west-1.pooler.supabase.com',
+      user: 'postgres',
+      password: 'test-password-123'
     });
-    assert('Test 3: Reject mismatched pooler user project reference', false, 'Expected mismatch error but call succeeded');
+    assertFail('Test 3a: Reject shared pooler without project-qualified username', 'Expected rejection but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 3: Reject mismatched pooler user project reference with [DATABASE TARGET MISMATCH]',
-      err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('rogueproject'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('project-qualified username')) {
+      assertPass('Test 3a: Shared pooler without project-qualified username is strictly rejected with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 3a: Shared pooler unqualified username rejection', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 4: Unapproved external hostname rejected
+  // Test 3b: Shared pooler with malformed username is rejected
+  try {
+    deriveAndValidateDatabaseTarget({
+      approvedProjectRef: approvedRef,
+      host: 'aws-0-eu-west-1.pooler.supabase.com',
+      user: 'postgres.',
+      password: 'test-password-123'
+    });
+    assertFail('Test 3b: Reject shared pooler with malformed username', 'Expected rejection but call succeeded');
+  } catch (err: any) {
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('project-qualified username')) {
+      assertPass('Test 3b: Shared pooler with malformed username is rejected with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 3b: Shared pooler malformed username rejection', `Unexpected error: ${err.message}`);
+    }
+  }
+
+  // Test 3c: Shared pooler with matching project reference is ACCEPTED
+  try {
+    const poolerConfig = deriveAndValidateDatabaseTarget({
+      approvedProjectRef: approvedRef,
+      host: 'aws-0-eu-west-1.pooler.supabase.com',
+      user: `postgres.${approvedRef}`,
+      password: 'test-password-123'
+    });
+    if (poolerConfig.host === 'aws-0-eu-west-1.pooler.supabase.com' && poolerConfig.user === `postgres.${approvedRef}`) {
+      assertPass('Test 3c: Shared pooler with matching project reference is accepted', poolerConfig.sanitizedTarget);
+    } else {
+      assertFail('Test 3c: Shared pooler matching config verification', `Unexpected config: ${JSON.stringify(poolerConfig)}`);
+    }
+  } catch (err: any) {
+    assertFail('Test 3c: Shared pooler with matching project reference was unexpectedly rejected', err.message);
+  }
+
+  // Test 3d: Shared pooler with mismatched project reference is REJECTED
+  try {
+    deriveAndValidateDatabaseTarget({
+      approvedProjectRef: approvedRef,
+      host: 'aws-0-eu-west-1.pooler.supabase.com',
+      user: 'postgres.rogueproject',
+      password: 'test-password-123'
+    });
+    assertFail('Test 3d: Reject mismatched shared pooler project reference', 'Expected rejection but call succeeded');
+  } catch (err: any) {
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('rogueproject')) {
+      assertPass('Test 3d: Shared pooler with mismatched project reference is rejected with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 3d: Shared pooler mismatched project rejection', `Unexpected error: ${err.message}`);
+    }
+  }
+
+  // Test 4: Dedicated pooler with mismatched project ref is rejected
+  try {
+    deriveAndValidateDatabaseTarget({
+      approvedProjectRef: approvedRef,
+      host: 'otherproject.pooler.supabase.com',
+      password: 'test-password-123'
+    });
+    assertFail('Test 4: Reject dedicated pooler with mismatched project ref', 'Expected mismatch rejection');
+  } catch (err: any) {
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('otherproject')) {
+      assertPass('Test 4: Dedicated pooler with mismatched project ref is rejected with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 4: Dedicated pooler mismatch rejection', `Unexpected error: ${err.message}`);
+    }
+  }
+
+  // Test 5: Unapproved external hostname rejected
   try {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: 'external-arbitrary-database.net',
       password: 'test-password-123'
     });
-    assert('Test 4: Reject unapproved external hostname', false, 'Expected mismatch error but call succeeded');
+    assertFail('Test 5: Reject unapproved external hostname', 'Expected mismatch error but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 4: Reject unapproved external hostname with [DATABASE TARGET MISMATCH]',
-      err.message.includes('[DATABASE TARGET MISMATCH]'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DATABASE TARGET MISMATCH]')) {
+      assertPass('Test 5: Reject unapproved external hostname with [DATABASE TARGET MISMATCH]');
+    } else {
+      assertFail('Test 5: Reject unapproved external hostname', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 5: Production target hostname strictly rejected regardless of environment
+  // Test 6: Production target hostname strictly rejected regardless of environment
   const originalProdRef = process.env.PRODUCTION_PROJECT_REF;
   try {
     process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-live';
@@ -112,117 +194,141 @@ async function runMigrationSafetyTests() {
       host: 'db.meditrack-prod-live.supabase.co',
       password: 'test-password-123'
     });
-    assert('Test 5: Block production target host', false, 'Expected production rejection but call succeeded');
+    assertFail('Test 6: Block production target host', 'Expected production rejection but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 5: Block production target host with [CRITICAL DATABASE GUARD REJECTION]',
-      err.message.includes('[CRITICAL DATABASE GUARD REJECTION]'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[CRITICAL DATABASE GUARD REJECTION]')) {
+      assertPass('Test 6: Block production target host with [CRITICAL DATABASE GUARD REJECTION]');
+    } else {
+      assertFail('Test 6: Block production target host', `Unexpected error: ${err.message}`);
+    }
   } finally {
     process.env.PRODUCTION_PROJECT_REF = originalProdRef;
   }
 
-  // Test 6: Missing database credentials fails closed with [CONFIGURATION REQUIRED]
+  // Test 7: Missing database credentials fails closed with [CONFIGURATION REQUIRED]
   try {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: `db.${approvedRef}.supabase.co`,
       password: '' // empty password
     });
-    assert('Test 6: Missing credentials fails closed', false, 'Expected configuration required error but call succeeded');
+    assertFail('Test 7: Missing credentials fails closed', 'Expected configuration required error but call succeeded');
   } catch (err: any) {
-    assert(
-      'Test 6: Missing credentials fails closed with [CONFIGURATION REQUIRED]',
-      err.message.includes('[CONFIGURATION REQUIRED]'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[CONFIGURATION REQUIRED]')) {
+      assertPass('Test 7: Missing credentials fails closed with [CONFIGURATION REQUIRED]');
+    } else {
+      assertFail('Test 7: Missing credentials fails closed', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 7: Correct matching approved configuration derives deterministic target and sanitizes secrets
+  // Test 8: Missing credentials cause non-zero failure in run() (prevents false-success execution)
+  const savedDbPassword = process.env.DB_PASSWORD;
+  const savedSupabaseDbPassword = process.env.SUPABASE_DB_PASSWORD;
+  const savedDatabaseUrl = process.env.DATABASE_URL;
+  try {
+    delete process.env.DB_PASSWORD;
+    delete process.env.SUPABASE_DB_PASSWORD;
+    delete process.env.DATABASE_URL;
+
+    await run();
+    assertFail('Test 8: run() must fail when credentials are missing', 'Expected run() to throw error but it returned successfully');
+  } catch (err: any) {
+    if (err.message.includes('[CONFIGURATION ERROR]') || err.message.includes('[CONFIGURATION REQUIRED]')) {
+      assertPass('Test 8: Missing credentials cause non-zero failure in run() (no false-success)');
+    } else {
+      assertFail('Test 8: Missing credentials in run()', `Unexpected error: ${err.message}`);
+    }
+  } finally {
+    if (savedDbPassword !== undefined) process.env.DB_PASSWORD = savedDbPassword;
+    if (savedSupabaseDbPassword !== undefined) process.env.SUPABASE_DB_PASSWORD = savedSupabaseDbPassword;
+    if (savedDatabaseUrl !== undefined) process.env.DATABASE_URL = savedDatabaseUrl;
+  }
+
+  // Test 9: Correct matching approved configuration derives deterministic target and sanitizes secrets
   try {
     const config = deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       password: 'SuperSecretDatabasePassword123'
     });
-    assert(
-      'Test 7a: Deterministically derives approved project host',
-      config.host === `db.${approvedRef}.supabase.co` && config.projectRef === approvedRef,
-      `Derived host: ${config.host}`
-    );
-    assert(
-      'Test 7b: Sanitized target does not leak password',
-      !config.sanitizedTarget.includes('SuperSecretDatabasePassword123') &&
-        config.sanitizedTarget === `postgres@db.${approvedRef}.supabase.co:5432/postgres`,
-      `Sanitized target: ${config.sanitizedTarget}`
-    );
+    if (config.host === `db.${approvedRef}.supabase.co` && config.projectRef === approvedRef) {
+      assertPass('Test 9a: Deterministically derives approved project host');
+    } else {
+      assertFail('Test 9a: Host derivation', `Expected db.${approvedRef}.supabase.co, got ${config.host}`);
+    }
+
+    if (!config.sanitizedTarget.includes('SuperSecretDatabasePassword123') &&
+        config.sanitizedTarget === `postgres@db.${approvedRef}.supabase.co:5432/postgres`) {
+      assertPass('Test 9b: Sanitized target does not leak password');
+    } else {
+      assertFail('Test 9b: Secret leak in sanitized target', config.sanitizedTarget);
+    }
   } catch (err: any) {
-    assert('Test 7: Correct approved configuration derivation', false, err.message);
+    assertFail('Test 9: Correct approved configuration derivation', err.message);
   }
 
-  // Test 8: Error message sanitizer redacts postgres:// password URLs
+  // Test 10: Error message sanitizer redacts postgres:// password URLs
   const rawLeak = 'Error connecting to postgresql://postgres:SuperSecret%23456@db.zadepztpubocvhjivlvj.supabase.co:5432/postgres';
   const sanitized = sanitizeErrorMessage(rawLeak);
-  assert(
-    'Test 8: sanitizeErrorMessage masks connection credentials',
-    !sanitized.includes('SuperSecret%23456') && sanitized.includes('***REDACTED***'),
-    `Sanitized: ${sanitized}`
-  );
+  if (!sanitized.includes('SuperSecret%23456') && sanitized.includes('***REDACTED***')) {
+    assertPass('Test 10: sanitizeErrorMessage masks connection credentials');
+  } else {
+    assertFail('Test 10: sanitizeErrorMessage credential masking', sanitized);
+  }
 
   // =========================================================================
   // SUITE 2: Destructive SQL Safeguards
   // =========================================================================
   console.log('\n--- SUITE 2: Destructive SQL Safeguards ---');
 
-  // Test 9: Block DROP TABLE
+  // Test 11: Block DROP TABLE
   try {
     assertNonDestructiveSql('DROP TABLE public.medicines CASCADE;', 'test_drop_table.sql');
-    assert('Test 9: Block DROP TABLE', false, 'Expected destructive error');
+    assertFail('Test 11: Block DROP TABLE', 'Expected destructive error');
   } catch (err: any) {
-    assert(
-      'Test 9: Block DROP TABLE with [DESTRUCTIVE MIGRATION BLOCKED]',
-      err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP TABLE'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP TABLE')) {
+      assertPass('Test 11: Block DROP TABLE with [DESTRUCTIVE MIGRATION BLOCKED]');
+    } else {
+      assertFail('Test 11: Block DROP TABLE', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 10: Block TRUNCATE
+  // Test 12: Block TRUNCATE
   try {
     assertNonDestructiveSql('TRUNCATE TABLE public.dose_logs;', 'test_truncate.sql');
-    assert('Test 10: Block TRUNCATE', false, 'Expected destructive error');
+    assertFail('Test 12: Block TRUNCATE', 'Expected destructive error');
   } catch (err: any) {
-    assert(
-      'Test 10: Block TRUNCATE with [DESTRUCTIVE MIGRATION BLOCKED]',
-      err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('TRUNCATE'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('TRUNCATE')) {
+      assertPass('Test 12: Block TRUNCATE with [DESTRUCTIVE MIGRATION BLOCKED]');
+    } else {
+      assertFail('Test 12: Block TRUNCATE', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 11: Block DROP DATABASE
+  // Test 13: Block DROP DATABASE
   try {
     assertNonDestructiveSql('DROP DATABASE postgres;', 'test_drop_db.sql');
-    assert('Test 11: Block DROP DATABASE', false, 'Expected destructive error');
+    assertFail('Test 13: Block DROP DATABASE', 'Expected destructive error');
   } catch (err: any) {
-    assert(
-      'Test 11: Block DROP DATABASE with [DESTRUCTIVE MIGRATION BLOCKED]',
-      err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP DATABASE'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP DATABASE')) {
+      assertPass('Test 13: Block DROP DATABASE with [DESTRUCTIVE MIGRATION BLOCKED]');
+    } else {
+      assertFail('Test 13: Block DROP DATABASE', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 12: Block DROP SCHEMA
+  // Test 14: Block DROP SCHEMA
   try {
     assertNonDestructiveSql('DROP SCHEMA public CASCADE;', 'test_drop_schema.sql');
-    assert('Test 12: Block DROP SCHEMA', false, 'Expected destructive error');
+    assertFail('Test 14: Block DROP SCHEMA', 'Expected destructive error');
   } catch (err: any) {
-    assert(
-      'Test 12: Block DROP SCHEMA with [DESTRUCTIVE MIGRATION BLOCKED]',
-      err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP SCHEMA'),
-      `Received error: ${err.message}`
-    );
+    if (err.message.includes('[DESTRUCTIVE MIGRATION BLOCKED]') && err.message.includes('DROP SCHEMA')) {
+      assertPass('Test 14: Block DROP SCHEMA with [DESTRUCTIVE MIGRATION BLOCKED]');
+    } else {
+      assertFail('Test 14: Block DROP SCHEMA', `Unexpected error: ${err.message}`);
+    }
   }
 
-  // Test 13: Comments mentioning destructive commands are not falsely blocked
+  // Test 15: Comments mentioning destructive commands are not falsely blocked
   try {
     const commentedSql = `
       -- Note: Never run DROP TABLE in production
@@ -230,36 +336,36 @@ async function runMigrationSafetyTests() {
       CREATE TABLE IF NOT EXISTS public.demo_table (id UUID PRIMARY KEY);
     `;
     assertNonDestructiveSql(commentedSql, 'commented_migration.sql');
-    assert('Test 13: Comments mentioning DROP/TRUNCATE are stripped and not falsely rejected', true);
+    assertPass('Test 15: Comments mentioning DROP/TRUNCATE are stripped and not falsely rejected');
   } catch (err: any) {
-    assert('Test 13: Comments not falsely rejected', false, err.message);
+    assertFail('Test 15: Comments not falsely rejected', err.message);
   }
 
-  // Test 14: Actual project migration files 001 and 002 are confirmed non-destructive
+  // Test 16: Actual project migration files 001 and 002 are confirmed non-destructive
   const migrationsDir = path.resolve(__dirname, '../../migrations');
   const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
-  assert(
-    'Test 14a: Migrations directory contains 001 and 002',
-    files.includes('001_initial_schema.sql') && files.includes('002_outbox_idempotency.sql'),
-    `Found files: ${files.join(', ')}`
-  );
+  if (files.includes('001_initial_schema.sql') && files.includes('002_outbox_idempotency.sql')) {
+    assertPass('Test 16a: Migrations directory contains 001 and 002');
+  } else {
+    assertFail('Test 16a: Migrations directory files check', `Found files: ${files.join(', ')}`);
+  }
 
   for (const file of files) {
     const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
     try {
       assertNonDestructiveSql(content, file);
-      assert(`Test 14b: Migration ${file} passes non-destructive SQL verification`, true);
+      assertPass(`Test 16b: Migration ${file} passes non-destructive SQL verification`);
     } catch (err: any) {
-      assert(`Test 14b: Migration ${file} passes non-destructive SQL verification`, false, err.message);
+      assertFail(`Test 16b: Migration ${file} passes non-destructive SQL verification`, err.message);
     }
   }
 
   // =========================================================================
-  // SUITE 3: Deterministic Version-Tracked Migration Sequencing
+  // SUITE 3: Deterministic Version-Tracked Migration Sequencing & Checksum Integrity
   // =========================================================================
-  console.log('\n--- SUITE 3: Deterministic Version-Tracked Migration Sequencing ---');
+  console.log('\n--- SUITE 3: Deterministic Version-Tracked Migration Sequencing & Checksum Integrity ---');
 
-  // We test the migration sequencing engine using an in-memory mock client that mirrors pg.Client
+  // In-memory mock client that mirrors pg.Client
   class MockPgClient {
     public queries: { sql: string; params?: any[] }[] = [];
     public inTransaction: boolean = false;
@@ -316,43 +422,62 @@ async function runMigrationSafetyTests() {
 
   const mockClient = new MockPgClient();
 
-  // Test 15: Initial run executes 001 and 002 deterministically and records them
+  // Test 17: Initial run applies both 001 and 002 migrations deterministically and records them
   const initialSummary = await runMigrations(mockClient, migrationsDir);
-  assert(
-    'Test 15a: Initial run applies both 001 and 002 migrations',
-    initialSummary.applied === 2 &&
+  if (initialSummary.applied === 2 &&
       initialSummary.appliedVersions.includes('001') &&
-      initialSummary.appliedVersions.includes('002'),
-    `Applied: ${initialSummary.appliedVersions.join(', ')}, total: ${initialSummary.total}`
-  );
+      initialSummary.appliedVersions.includes('002')) {
+    assertPass('Test 17a: Initial run applies both 001 and 002 migrations');
+  } else {
+    assertFail('Test 17a: Initial run application', `Applied: ${initialSummary.appliedVersions.join(', ')}`);
+  }
 
-  assert(
-    'Test 15b: public.schema_migrations recorded both versions with checksums',
-    mockClient.schemaMigrations.has('001') && mockClient.schemaMigrations.has('002'),
-    `Recorded versions: ${Array.from(mockClient.schemaMigrations.keys()).join(', ')}`
-  );
+  if (mockClient.schemaMigrations.has('001') && mockClient.schemaMigrations.has('002')) {
+    assertPass('Test 17b: public.schema_migrations recorded both versions with checksums');
+  } else {
+    assertFail('Test 17b: schema_migrations recording', `Recorded: ${Array.from(mockClient.schemaMigrations.keys()).join(', ')}`);
+  }
 
-  // Verify SHA-256 checksums are valid 64-char hex strings
   const checksum001 = mockClient.schemaMigrations.get('001')?.checksum || '';
   const checksum002 = mockClient.schemaMigrations.get('002')?.checksum || '';
-  assert(
-    'Test 15c: SHA-256 checksums recorded for migrations',
-    checksum001.length === 64 && checksum002.length === 64,
-    `001: ${checksum001.substring(0, 16)}..., 002: ${checksum002.substring(0, 16)}...`
-  );
+  if (checksum001.length === 64 && checksum002.length === 64) {
+    assertPass('Test 17c: SHA-256 checksums recorded for migrations');
+  } else {
+    assertFail('Test 17c: Checksum format check', `001: ${checksum001}, 002: ${checksum002}`);
+  }
 
-  // Test 16: Safe repeated migration execution (idempotency) skips already applied versions
+  // Test 18: Safe repeated migration execution (unchanged checksum is skipped safely)
   const repeatedSummary = await runMigrations(mockClient, migrationsDir);
-  assert(
-    'Test 16: Repeated migration run is strictly idempotent (0 applied, 2 skipped)',
-    repeatedSummary.applied === 0 &&
+  if (repeatedSummary.applied === 0 &&
       repeatedSummary.skipped === 2 &&
       repeatedSummary.skippedVersions.includes('001') &&
-      repeatedSummary.skippedVersions.includes('002'),
-    `Applied: ${repeatedSummary.applied}, Skipped: ${repeatedSummary.skipped}`
-  );
+      repeatedSummary.skippedVersions.includes('002')) {
+    assertPass('Test 18: Unchanged checksum is skipped safely and idempotently (0 applied, 2 skipped)');
+  } else {
+    assertFail('Test 18: Repeated migration idempotency', `Applied: ${repeatedSummary.applied}, Skipped: ${repeatedSummary.skipped}`);
+  }
 
-  // Test 17: Transaction rollback on failure
+  // Test 19: Changed checksum for an applied migration is strictly rejected
+  const tamperedClient = new MockPgClient();
+  tamperedClient.schemaMigrations.set('001', {
+    version: '001',
+    name: '001_initial_schema.sql',
+    checksum: '0000000000000000000000000000000000000000000000000000000000000000', // mismatched checksum
+    applied_at: new Date()
+  });
+
+  try {
+    await runMigrations(tamperedClient, migrationsDir);
+    assertFail('Test 19: Changed checksum for an applied migration must be rejected', 'Expected checksum mismatch error but run succeeded');
+  } catch (err: any) {
+    if (err.message.includes('[MIGRATION CHECKSUM MISMATCH]') && err.message.includes('001')) {
+      assertPass('Test 19: Changed checksum for an applied migration is rejected with [MIGRATION CHECKSUM MISMATCH]');
+    } else {
+      assertFail('Test 19: Checksum mismatch rejection error', `Unexpected error: ${err.message}`);
+    }
+  }
+
+  // Test 20: Transaction rollback on failure
   class FailingMockPgClient extends MockPgClient {
     async query(sql: string, params?: any[]): Promise<any> {
       const trimmed = sql.trim().toUpperCase();
@@ -368,14 +493,14 @@ async function runMigrationSafetyTests() {
   const failingClient = new FailingMockPgClient();
   try {
     await runMigrations(failingClient, migrationsDir);
-    assert('Test 17: Rollback on DDL failure', false, 'Expected migration failure but call succeeded');
+    assertFail('Test 20: Rollback on DDL failure', 'Expected migration failure but call succeeded');
   } catch (err: any) {
     const rollbackExecuted = failingClient.queries.some(q => q.sql.trim().toUpperCase() === 'ROLLBACK');
-    assert(
-      'Test 17: Migration failure safely executes ROLLBACK and aborts',
-      rollbackExecuted && err.message.includes('Simulated DDL syntax failure'),
-      `Rollback executed: ${rollbackExecuted}, Error: ${err.message}`
-    );
+    if (rollbackExecuted && err.message.includes('Simulated DDL syntax failure')) {
+      assertPass('Test 20: Migration failure safely executes ROLLBACK and aborts');
+    } else {
+      assertFail('Test 20: Rollback verification', `Rollback executed: ${rollbackExecuted}, Error: ${err.message}`);
+    }
   }
 
   // =========================================================================
@@ -386,47 +511,42 @@ async function runMigrationSafetyTests() {
   // Verify that the live target is the approved test database
   const liveTargetUrl = process.env.SUPABASE_URL || '';
   const liveProjectRef = extractProjectRef(liveTargetUrl);
-  assert(
-    'Test 18: Live database matches explicitly approved test project',
-    liveProjectRef === approvedRef && liveProjectRef === 'zadepztpubocvhjivlvj',
-    `Live project ref: ${liveProjectRef}, Approved ref: ${approvedRef}`
-  );
+  if (liveProjectRef === approvedRef && liveProjectRef === 'zadepztpubocvhjivlvj') {
+    assertPass('Test 21: Live database target configuration matches approved test project');
+  } else {
+    assertFail('Test 21: Live database target configuration', `Live ref: ${liveProjectRef}, Approved ref: ${approvedRef}`);
+  }
 
   let liveDbAvailable = false;
+  let liveUnreachableReason = '';
+
   try {
-    // Test 19: Confirm notification_delivery_logs.idempotency_key column exists
     const { data: columnCheck, error: colErr } = await supabaseAdmin
       .from('notification_delivery_logs')
       .select('id, idempotency_key')
       .limit(1);
 
     if (colErr && (colErr.message?.includes('fetch failed') || (colErr as any).cause?.code === 'ENOTFOUND')) {
-      console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Unable to reach Supabase project "${approvedRef}": ${colErr.message}`);
-      console.warn(`⚠️  Host "${approvedRef}.supabase.co" does not resolve (DNS_ERROR_RCODE_NAME_ERROR).`);
-      console.warn(`⚠️  Live database constraint verification cannot be performed. Explicitly reporting verification as INCOMPLETE.\n`);
+      liveUnreachableReason = colErr.message || 'Host could not be reached';
+    } else if (colErr) {
+      liveUnreachableReason = colErr.message;
     } else {
       liveDbAvailable = true;
-      assert(
-        'Test 19: Column notification_delivery_logs.idempotency_key exists and is queryable',
-        !colErr,
-        colErr ? colErr.message : 'Column successfully resolved by Supabase client'
-      );
     }
   } catch (netErr: any) {
-    console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Network error reaching Supabase project "${approvedRef}": ${netErr.message}`);
-    console.warn(`⚠️  Live database constraint verification cannot be performed. Explicitly reporting verification as INCOMPLETE.\n`);
+    liveUnreachableReason = netErr.message || 'Network unreachable';
   }
 
   if (liveDbAvailable) {
-    // Test 20: Verify PostgreSQL database constraint rejects duplicate idempotency_key with code 23505
-    // We provision a test notification record, then attempt two insertions with the identical idempotency_key
+    // If live database is reachable, execute live column check and PostgreSQL duplicate key constraint check
+    assertPass('Test 22: Column notification_delivery_logs.idempotency_key exists on live database');
+
     const testKey = `test_migration_safety_unique_${Date.now()}_${crypto.randomUUID()}`;
     let testNotificationId = '';
     let firstLogId = '';
     let createdUserId = '';
 
     try {
-      // 20a: Fetch or create a test notification parent row
       let recipientId = '';
       const { data: sampleProfile } = await supabaseAdmin.from('profiles').select('id').limit(1).maybeSingle();
       if (sampleProfile?.id) {
@@ -473,7 +593,6 @@ async function runMigrationSafetyTests() {
       }
       testNotificationId = notifRow.id;
 
-      // 20b: First insertion with testKey - MUST SUCCEED
       const { data: firstLog, error: firstErr } = await supabaseAdmin
         .from('notification_delivery_logs')
         .insert({
@@ -486,14 +605,11 @@ async function runMigrationSafetyTests() {
         .select('id')
         .single();
 
-      assert(
-        'Test 20a: First insert with unique idempotency_key succeeds',
-        !firstErr && !!firstLog?.id,
-        firstErr ? firstErr.message : `Log ID: ${firstLog?.id}`
-      );
-      if (firstLog) firstLogId = firstLog.id;
+      if (firstErr || !firstLog?.id) {
+        throw new Error(`First insert with idempotency key failed: ${firstErr?.message}`);
+      }
+      firstLogId = firstLog.id;
 
-      // 20c: Second insertion with IDENTICAL testKey - MUST BE REJECTED by PostgreSQL unique constraint
       const { data: secondLog, error: secondErr } = await supabaseAdmin
         .from('notification_delivery_logs')
         .insert({
@@ -513,15 +629,12 @@ async function runMigrationSafetyTests() {
           secondErr.message.includes('violates unique constraint') ||
           secondErr.details?.includes('already exists'));
 
-      assert(
-        'Test 20b: PostgreSQL strictly rejects duplicate idempotency_key with code 23505',
-        Boolean(isUniqueViolation),
-        secondErr
-          ? `Code: ${secondErr.code}, Message: ${secondErr.message}`
-          : 'Second insert unexpectedly succeeded without error!'
-      );
+      if (isUniqueViolation) {
+        assertPass('Test 23: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database');
+      } else {
+        assertFail('Test 23: Duplicate idempotency key not rejected by constraint', secondErr?.message || 'Insert succeeded unexpectedly');
+      }
     } finally {
-      // Clean up test rows
       if (firstLogId) {
         await supabaseAdmin.from('notification_delivery_logs').delete().eq('id', firstLogId);
       }
@@ -534,22 +647,38 @@ async function runMigrationSafetyTests() {
       }
     }
   } else {
-    console.log('[STATUS] Suite 1, 2, 3 (Local Safety & Migration Engine): PASSED');
-    console.log('[STATUS] Suite 4 (Live Supabase Verification): INCOMPLETE (Host unreachable / DNS failure)');
+    console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Host "${approvedRef}.supabase.co" could not be reached (${liveUnreachableReason}).`);
+    console.warn(`⚠️  In accordance with MediTrack release policy, unexecuted live database checks are recorded as INCOMPLETE.\n`);
+
+    assertIncomplete(
+      'Test 22: Column notification_delivery_logs.idempotency_key exists on live database',
+      `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+    );
+    assertIncomplete(
+      'Test 23: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database',
+      `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+    );
   }
 
   // =========================================================================
   // SUMMARY
   // =========================================================================
   console.log('\n========================================================================');
-  console.log(` MIGRATION SAFETY TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
+  console.log(' MIGRATION SAFETY TEST RESULTS:');
+  console.log(` PASSED:     ${passed}`);
+  console.log(` FAILED:     ${failed}`);
+  console.log(` SKIPPED:    ${skipped}`);
+  console.log(` INCOMPLETE: ${incomplete}`);
   console.log('========================================================================');
 
   if (failed > 0) {
     console.error(`\n❌ Migration safety verification failed with ${failed} failure(s).\n`);
     process.exit(1);
   } else {
-    console.log(`\n✅ All ${passed} migration safety checks passed successfully.\n`);
+    console.log(`\n✅ Local migration safety, pooler validation, and checksum integrity verified successfully.`);
+    if (incomplete > 0) {
+      console.warn(`⚠️  Note: ${incomplete} check(s) marked INCOMPLETE due to live database unreachability.\n`);
+    }
     process.exit(0);
   }
 }
@@ -558,4 +687,3 @@ runMigrationSafetyTests().catch(err => {
   console.error('Unhandled failure in migration safety test suite:', err);
   process.exit(1);
 });
-

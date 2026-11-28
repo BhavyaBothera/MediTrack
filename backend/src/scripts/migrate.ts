@@ -178,13 +178,16 @@ export function deriveAndValidateDatabaseTarget(options?: MigrationTargetOptions
     const isSharedPooler = /^aws-[a-z0-9-]+\.pooler\.supabase\.com$/.test(normalizedHost);
     if (isSharedPooler) {
       const userParts = targetUser.split('.');
-      if (userParts.length > 1) {
-        const userRef = userParts[1].toLowerCase();
-        if (userRef !== approvedProjectRef) {
-          throw new Error(
-            `[DATABASE TARGET MISMATCH] Connection user "${targetUser}" specifies project "${userRef}", which does not match approved test project "${approvedProjectRef}".`
-          );
-        }
+      if (userParts.length !== 2 || !userParts[0] || !userParts[1]) {
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Shared Supabase pooler requires a project-qualified username (e.g. postgres.<project_ref>), but received "${targetUser}".`
+        );
+      }
+      const userRef = userParts[1].toLowerCase();
+      if (userRef !== approvedProjectRef) {
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Connection user "${targetUser}" specifies project "${userRef}", which does not match approved test project "${approvedProjectRef}".`
+        );
       }
     } else {
       // Case 3: Supabase dedicated pooler host <project_ref>.pooler.supabase.com
@@ -299,20 +302,27 @@ export async function runMigrations(
     const versionMatch = file.match(/^([0-9]+)/);
     const version = versionMatch ? versionMatch[1] : file;
 
-    if (appliedMap.has(version)) {
-      const existing = appliedMap.get(version)!;
-      console.log(`[Migration] Version ${version} (${file}) already applied at ${existing.applied_at}. Skipping.`);
-      summary.skipped++;
-      summary.skippedVersions.push(version);
-      continue;
-    }
-
     const fullPath = path.join(migrationsDir, file);
     const content = fs.readFileSync(fullPath, 'utf-8');
 
     assertNonDestructiveSql(content, file);
 
     const checksum = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
+
+    if (appliedMap.has(version)) {
+      const existing = appliedMap.get(version)!;
+      if (existing.checksum && existing.checksum !== checksum) {
+        throw new Error(
+          `[MIGRATION CHECKSUM MISMATCH] Migration version "${version}" (${file}) has been modified since it was applied! Stored checksum: ${existing.checksum}, current file checksum: ${checksum}. Historical migrations must be immutable.`
+        );
+      }
+      console.log(
+        `[Migration] Version ${version} (${file}) already applied at ${existing.applied_at} with matching checksum (${checksum.substring(0, 12)}...). Skipping.`
+      );
+      summary.skipped++;
+      summary.skippedVersions.push(version);
+      continue;
+    }
 
     console.log(`[Migration] Applying version ${version} (${file}, sha256: ${checksum.substring(0, 12)}...)...`);
 
@@ -351,7 +361,7 @@ export async function run(): Promise<void> {
   } catch (err: any) {
     if (err.message && err.message.includes('[CONFIGURATION REQUIRED]')) {
       const projectRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '') || 'unknown';
-      console.warn(`\n⚠️  ${err.message}`);
+      console.error(`\n🚨 ${err.message}`);
       console.log('\n======================================================');
       console.log('ACTION REQUIRED: Database Migration (Direct Postgres Credentials Missing)');
       console.log('======================================================');
@@ -363,7 +373,7 @@ export async function run(): Promise<void> {
       console.log('3. Run backend/migrations/001_initial_schema.sql');
       console.log('4. Run backend/migrations/002_outbox_idempotency.sql');
       console.log('======================================================\n');
-      return;
+      throw new Error(`[CONFIGURATION ERROR] Migration aborted: ${err.message}`);
     }
     throw err;
   }
