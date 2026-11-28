@@ -1,6 +1,10 @@
 import { env } from '../config/env';
 
+export type SupabasePolicyMode = 'application' | 'migration_test';
+
 export interface SupabaseUrlValidationOptions {
+  policy?: SupabasePolicyMode;
+  expectedProjectRef?: string;
   approvedProjectRefs?: string[];
   allowLocalDevelopment?: boolean;
 }
@@ -11,7 +15,8 @@ export interface ValidatedSupabaseUrl {
 }
 
 /**
- * Validates the complete SUPABASE_URL according to strict security invariants.
+ * Validates the complete SUPABASE_URL according to strict security invariants
+ * and policy separation.
  *
  * Enforces:
  * 1. Complete URL validation, not just first hostname segment.
@@ -20,7 +25,16 @@ export interface ValidatedSupabaseUrl {
  * 4. Reject arbitrary domains (<ref>.attacker.com, <ref>.example.org, attacker-<ref>.supabase.co).
  * 5. Reject URLs with embedded credentials (user:pass@...) or custom ports.
  * 6. Reject sub-paths, query parameters, or hash fragments.
- * 7. Validate project reference against approved test list and reject production identifiers.
+ * 7. Policy Separation:
+ *    - 'application' policy:
+ *      - Requires explicitly configured expected project reference (fail closed if missing/malformed).
+ *      - Matches URL project reference against expected project reference.
+ *      - Permits explicitly configured production project when running in legitimate production mode (NODE_ENV=production).
+ *      - Rejects production project reference when running in non-production environments.
+ *    - 'migration_test' policy:
+ *      - Unconditionally rejects production project references regardless of NODE_ENV.
+ *      - Requires explicit test authorization (TEST_EXECUTION_AUTHORIZED=true).
+ *      - Requires and validates against approved test project reference.
  * 8. Explicit local-development mode only if explicitly enabled in non-production.
  */
 export function validateAndExtractSupabaseUrl(
@@ -50,14 +64,15 @@ export function validateAndExtractSupabaseUrl(
   }
 
   const hostname = parsed.hostname.toLowerCase();
+  const currentEnv = (process.env.NODE_ENV || env.NODE_ENV || 'development').toLowerCase();
+  const isProd = currentEnv === 'production';
 
   // Local development handling
   const isLocal = ['localhost', '127.0.0.1', '::1'].includes(hostname);
   if (isLocal) {
     const isLocalAllowed =
       options?.allowLocalDevelopment ||
-      (process.env.ALLOW_LOCAL_SUPABASE === 'true' &&
-        (process.env.NODE_ENV || env.NODE_ENV || '').toLowerCase() !== 'production');
+      (process.env.ALLOW_LOCAL_SUPABASE === 'true' && !isProd);
 
     if (!isLocalAllowed) {
       throw new Error(
@@ -108,30 +123,132 @@ export function validateAndExtractSupabaseUrl(
   }
 
   const currentProjectRef = match[1];
+  const policy: SupabasePolicyMode = options?.policy || 'application';
 
-  // Validate against production project reference
   const productionRefs = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '')
     .split(',')
     .map(s => s.trim().toLowerCase())
     .filter(Boolean);
 
-  if (productionRefs.length > 0 && productionRefs.includes(currentProjectRef.toLowerCase())) {
+  const isDesignatedProduction =
+    productionRefs.length > 0 && productionRefs.includes(currentProjectRef.toLowerCase());
+
+  // =========================================================================
+  // Policy 1: Migration & Test Policy
+  // =========================================================================
+  if (policy === 'migration_test') {
+    // 1. Unconditionally reject production database targets regardless of NODE_ENV
+    if (isDesignatedProduction) {
+      throw new Error(
+        `[CRITICAL DATABASE GUARD REJECTION] Target database "${currentProjectRef}" in SUPABASE_URL is explicitly designated as PRODUCTION. ` +
+        `Migrations and test operations against production databases are unconditionally prohibited.`
+      );
+    }
+
+    // 2. Require explicit test authorization
+    if (process.env.TEST_EXECUTION_AUTHORIZED !== 'true') {
+      throw new Error(
+        `[AUTHORIZATION REJECTION] Test and migration operations require an explicit authorization flag ` +
+        `(TEST_EXECUTION_AUTHORIZED=true). Refusing execution without authorization.`
+      );
+    }
+
+    // 3. Validate against approved test reference list
+    const rawApprovedRefs = options?.approvedProjectRefs ||
+      (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF || '')
+        .split(',')
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+
+    if (rawApprovedRefs.length === 0) {
+      throw new Error(
+        `[CONFIGURATION REJECTION] APPROVED_TEST_PROJECT_REF is not configured. ` +
+        `Refusing to execute migration/test operations without an explicit approved test database identifier.`
+      );
+    }
+
+    if (!rawApprovedRefs.includes(currentProjectRef.toLowerCase())) {
+      throw new Error(
+        `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${rawApprovedRefs.join(', ')}]).`
+      );
+    }
+
+    // 4. If explicit expected project ref is passed, verify exact match
+    if (options?.expectedProjectRef && options.expectedProjectRef.trim().toLowerCase() !== currentProjectRef.toLowerCase()) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Database project "${currentProjectRef}" extracted from SUPABASE_URL ` +
+        `does not match expected project "${options.expectedProjectRef}".`
+      );
+    }
+
+    return {
+      projectRef: currentProjectRef,
+      validatedUrl: `https://${currentProjectRef}.supabase.co`
+    };
+  }
+
+  // =========================================================================
+  // Policy 2: Application Runtime Policy
+  // =========================================================================
+  // Application runtime requires an explicitly configured expected project reference
+  const expectedRef = (
+    options?.expectedProjectRef !== undefined
+      ? options.expectedProjectRef
+      : (process.env.SUPABASE_PROJECT_REF ||
+         env.SUPABASE_PROJECT_REF ||
+         (isProd
+           ? (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF)
+           : (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF)))
+  )?.trim();
+
+  if (!expectedRef || expectedRef === '') {
     throw new Error(
-      `[CRITICAL DATABASE GUARD REJECTION] Target database "${currentProjectRef}" in SUPABASE_URL is explicitly designated as PRODUCTION.`
+      `[CONFIGURATION REJECTION] No expected Supabase project reference configured for application runtime. ` +
+      `An explicit expected project reference is required before initializing Supabase clients ` +
+      `(configure SUPABASE_PROJECT_REF, or APPROVED_TEST_PROJECT_REF / PRODUCTION_PROJECT_REF).`
     );
   }
 
-  // Validate against approved test reference list if provided
-  const rawApprovedRefs = options?.approvedProjectRefs ||
-    (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF || '')
-      .split(',')
-      .map(s => s.trim().toLowerCase())
-      .filter(Boolean);
-
-  if (rawApprovedRefs.length > 0 && !rawApprovedRefs.includes(currentProjectRef.toLowerCase())) {
+  // Validate format of expected project ref
+  if (!/^[a-z0-9_-]+$/i.test(expectedRef)) {
     throw new Error(
-      `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${rawApprovedRefs.join(', ')}]).`
+      `[CONFIGURATION REJECTION] Malformed expected Supabase project reference ("${expectedRef}"). Must be alphanumeric.`
     );
+  }
+
+  // Target database must exactly match expected project reference
+  if (currentProjectRef.toLowerCase() !== expectedRef.toLowerCase()) {
+    throw new Error(
+      `[DATABASE TARGET MISMATCH] Database project "${currentProjectRef}" in SUPABASE_URL ` +
+      `does not match explicitly configured expected project reference ("${expectedRef}").`
+    );
+  }
+
+  // In non-production, connecting to production database is strictly prohibited
+  if (isDesignatedProduction) {
+    if (!isProd) {
+      throw new Error(
+        `[CRITICAL DATABASE GUARD REJECTION] Target database "${currentProjectRef}" in SUPABASE_URL is explicitly designated as PRODUCTION, ` +
+        `but current environment (NODE_ENV=${currentEnv}) is NOT production. Refusing to connect non-production application to production database.`
+      );
+    }
+    // In production environment (NODE_ENV=production), connecting to configured production project is permitted
+  } else if (isProd && productionRefs.length > 0) {
+    // In production environment, connecting to non-production target when production ref is configured is rejected
+    throw new Error(
+      `[CRITICAL DATABASE GUARD REJECTION] Application is running in PRODUCTION mode (NODE_ENV=production), ` +
+      `but target database "${currentProjectRef}" is not in configured PRODUCTION_PROJECT_REF ([${productionRefs.join(', ')}]).`
+    );
+  }
+
+  // Validate against approved test reference list if explicitly provided in options
+  if (options?.approvedProjectRefs && options.approvedProjectRefs.length > 0) {
+    const approvedList = options.approvedProjectRefs.map(r => r.toLowerCase());
+    if (!approvedList.includes(currentProjectRef.toLowerCase())) {
+      throw new Error(
+        `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${approvedList.join(', ')}]).`
+      );
+    }
   }
 
   return {
@@ -148,8 +265,12 @@ export function validateAndExtractSupabaseUrl(
 export function extractProjectRef(supabaseUrl?: string): string {
   if (!supabaseUrl) return '';
   try {
-    const { projectRef } = validateAndExtractSupabaseUrl(supabaseUrl);
-    return projectRef;
+    const parsed = new URL(supabaseUrl.trim());
+    if (parsed.protocol !== 'https:' && !['localhost', '127.0.0.1', '::1'].includes(parsed.hostname.toLowerCase())) {
+      return '';
+    }
+    const match = parsed.hostname.toLowerCase().match(/^([a-z0-9_-]+)\.supabase\.co$/);
+    return match ? match[1] : '';
   } catch {
     return '';
   }
@@ -194,18 +315,7 @@ export function assertSafeExecutionEnvironment(operationName: string): void {
     throw new Error(errorMsg);
   }
 
-  // 3 & 4. Validate target database configuration and project reference
-  const targetUrl = process.env.SUPABASE_URL || env.SUPABASE_URL;
-  let currentProjectRef: string;
-  try {
-    const validated = validateAndExtractSupabaseUrl(targetUrl);
-    currentProjectRef = validated.projectRef;
-  } catch (err: any) {
-    const errorMsg = `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ${err.message}`;
-    console.error(`\n🚨 ${errorMsg}\n`);
-    throw new Error(errorMsg);
-  }
-
+  // 3. Validate APPROVED_TEST_PROJECT_REF presence
   const rawApprovedRefs = process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF || '';
   if (!rawApprovedRefs || rawApprovedRefs.trim() === '') {
     const errorMsg =
@@ -215,40 +325,14 @@ export function assertSafeExecutionEnvironment(operationName: string): void {
     throw new Error(errorMsg);
   }
 
-  const approvedRefs = rawApprovedRefs
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (approvedRefs.length === 0) {
-    const errorMsg =
-      `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ` +
-      `No valid project references found in APPROVED_TEST_PROJECT_REF. Execution blocked.`;
-    console.error(`\n🚨 ${errorMsg}\n`);
-    throw new Error(errorMsg);
-  }
-
-  const productionRefs = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  // If matches production ref, reject IMMEDIATELY regardless of NODE_ENV!
-  if (productionRefs.length > 0 && productionRefs.includes(currentProjectRef.toLowerCase())) {
-    const errorMsg =
-      `[CRITICAL DATABASE GUARD REJECTION] Operation "${operationName}" was blocked! ` +
-      `Target database "${currentProjectRef}" is explicitly designated as PRODUCTION. ` +
-      `NODE_ENV=${currentEnv} cannot bypass this guard.`;
-    console.error(`\n🚨 ${errorMsg}\n`);
-    throw new Error(errorMsg);
-  }
-
-  // Target must strictly match approved test list
-  if (!approvedRefs.includes(currentProjectRef.toLowerCase())) {
-    const errorMsg =
-      `[DATABASE TARGET REJECTION] Operation "${operationName}" was blocked! ` +
-      `Database project "${currentProjectRef || 'unknown'}" is NOT in the approved test database list ` +
-      `([${approvedRefs.join(', ')}]). Refusing to execute against unapproved database.`;
+  // 4. Validate target database configuration and project reference under migration_test policy
+  const targetUrl = process.env.SUPABASE_URL || env.SUPABASE_URL;
+  let currentProjectRef: string;
+  try {
+    const validated = validateAndExtractSupabaseUrl(targetUrl, { policy: 'migration_test' });
+    currentProjectRef = validated.projectRef;
+  } catch (err: any) {
+    const errorMsg = `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ${err.message}`;
     console.error(`\n🚨 ${errorMsg}\n`);
     throw new Error(errorMsg);
   }

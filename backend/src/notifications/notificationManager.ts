@@ -170,6 +170,7 @@ export class NotificationManager {
     doseId?: string;
     medicineId?: string;
     channelsOverride?: string[];
+    isTestMode?: boolean;
   }): Promise<{ notificationId: string; results: DeliveryResult[] }> {
     const severity = params.severity || 'info';
     const isCritical = severity === 'critical' || params.type === 'caretaker_overdue_alert';
@@ -177,9 +178,17 @@ export class NotificationManager {
     // 1. Fetch recipient profile and preferences
     const { data: recipient } = await supabaseAdmin
       .from('profiles')
-      .select('id, email, phone, timezone')
+      .select('id, email, phone, timezone, full_name')
       .eq('id', params.recipientId)
       .single();
+
+    // Determine synthetic test fixture isolation
+    const isSyntheticTest =
+      params.isTestMode === true ||
+      params.title.includes('[TEST ONLY') ||
+      recipient?.email?.endsWith('.test') ||
+      recipient?.full_name?.includes('SYNTHETIC_TEST') ||
+      process.env.TEST_EXECUTION_AUTHORIZED === 'true';
 
     const { data: preferences } = await supabaseAdmin
       .from('notification_preferences')
@@ -284,6 +293,7 @@ export class NotificationManager {
               max_attempts: 1,
               next_retry_at: new Date().toISOString(),
               delivered_at: new Date().toISOString(),
+              isTestMode: isSyntheticTest,
             },
             delivered_at: new Date().toISOString(),
           });
@@ -317,6 +327,8 @@ export class NotificationManager {
           holdReason: 'quiet_hours',
           metadata: {
             pushSubscription: preferences?.push_subscription,
+            isTestMode: isSyntheticTest,
+            syntheticFixture: isSyntheticTest,
           },
         });
 
@@ -350,6 +362,8 @@ export class NotificationManager {
           idempotencyKey,
           metadata: {
             pushSubscription: preferences?.push_subscription,
+            isTestMode: isSyntheticTest,
+            syntheticFixture: isSyntheticTest,
           },
         });
 
