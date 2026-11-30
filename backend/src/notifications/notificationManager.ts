@@ -112,8 +112,12 @@ export function evaluateQuietHours(
 
 export class NotificationManager {
   private providers: Map<string, NotificationProvider> = new Map();
+  private client: any;
+  private outbox: NotificationOutbox;
 
-  constructor() {
+  constructor(customClient?: any, customOutbox?: NotificationOutbox) {
+    this.client = customClient || supabaseAdmin;
+    this.outbox = customOutbox || notificationOutbox;
     this.registerProvider(new InAppProvider());
     this.registerProvider(new EmailProvider());
     this.registerProvider(new WhatsAppProvider());
@@ -170,27 +174,29 @@ export class NotificationManager {
     doseId?: string;
     medicineId?: string;
     channelsOverride?: string[];
+    isSynthetic?: boolean;
     isTestMode?: boolean;
+    metadata?: Record<string, any>;
   }): Promise<{ notificationId: string; results: DeliveryResult[] }> {
     const severity = params.severity || 'info';
     const isCritical = severity === 'critical' || params.type === 'caretaker_overdue_alert';
 
+    // Synthetic test isolation relies strictly on explicit trusted metadata
+    const isSynthetic = Boolean(
+      params.isSynthetic === true ||
+      params.isTestMode === true ||
+      params.metadata?.isSynthetic === true ||
+      params.metadata?.isTestMode === true
+    );
+
     // 1. Fetch recipient profile and preferences
-    const { data: recipient } = await supabaseAdmin
+    const { data: recipient } = await this.client
       .from('profiles')
       .select('id, email, phone, timezone, full_name')
       .eq('id', params.recipientId)
       .single();
 
-    // Determine synthetic test fixture isolation
-    const isSyntheticTest =
-      params.isTestMode === true ||
-      params.title.includes('[TEST ONLY') ||
-      recipient?.email?.endsWith('.test') ||
-      recipient?.full_name?.includes('SYNTHETIC_TEST') ||
-      process.env.TEST_EXECUTION_AUTHORIZED === 'true';
-
-    const { data: preferences } = await supabaseAdmin
+    const { data: preferences } = await this.client
       .from('notification_preferences')
       .select('*')
       .eq('user_id', params.recipientId)
@@ -207,7 +213,7 @@ export class NotificationManager {
     );
 
     // 3. Persist notification in database queue
-    const { data: notifRecord, error: notifError } = await supabaseAdmin
+    const { data: notifRecord, error: notifError } = await this.client
       .from('notifications')
       .insert({
         recipient_id: params.recipientId,
@@ -280,7 +286,7 @@ export class NotificationManager {
           const res = await provider.send(payload);
           results.push(res);
 
-          await supabaseAdmin.from('notification_delivery_logs').insert({
+          await this.client.from('notification_delivery_logs').insert({
             notification_id: notificationId,
             channel: 'in_app',
             recipient_address: null,
@@ -293,7 +299,8 @@ export class NotificationManager {
               max_attempts: 1,
               next_retry_at: new Date().toISOString(),
               delivered_at: new Date().toISOString(),
-              isTestMode: isSyntheticTest,
+              isSynthetic,
+              isTestMode: isSynthetic,
             },
             delivered_at: new Date().toISOString(),
           });
@@ -312,7 +319,7 @@ export class NotificationManager {
         );
 
         // Queue in outbox with holdUntil set to quietEndUtc
-        const { outboxId } = await notificationOutbox.enqueue({
+        const { outboxId } = await this.outbox.enqueue({
           notificationId,
           channel: channel as any,
           recipientId: params.recipientId,
@@ -325,10 +332,12 @@ export class NotificationManager {
           idempotencyKey,
           holdUntil: quietEval.quietEndUtc,
           holdReason: 'quiet_hours',
+          isSynthetic,
           metadata: {
             pushSubscription: preferences?.push_subscription,
-            isTestMode: isSyntheticTest,
-            syntheticFixture: isSyntheticTest,
+            isSynthetic,
+            isTestMode: isSynthetic,
+            ...params.metadata,
           },
         });
 
@@ -349,7 +358,7 @@ export class NotificationManager {
 
       // External Channels: Immediate dispatch through persistent outbox
       try {
-        const { outboxId, isDuplicate } = await notificationOutbox.enqueue({
+        const { outboxId, isDuplicate } = await this.outbox.enqueue({
           notificationId,
           channel: channel as any,
           recipientId: params.recipientId,
@@ -360,10 +369,12 @@ export class NotificationManager {
           severity,
           recipientAddress,
           idempotencyKey,
+          isSynthetic,
           metadata: {
             pushSubscription: preferences?.push_subscription,
-            isTestMode: isSyntheticTest,
-            syntheticFixture: isSyntheticTest,
+            isSynthetic,
+            isTestMode: isSynthetic,
+            ...params.metadata,
           },
         });
 
@@ -373,7 +384,7 @@ export class NotificationManager {
         }
 
         // Atomically claim the enqueued job using conditional CAS before calling provider (P0-2)
-        const claimedJob = await notificationOutbox.claimSingleJob(outboxId, idempotencyKey);
+        const claimedJob = await this.outbox.claimSingleJob(outboxId, idempotencyKey);
         if (!claimedJob) {
           console.log(
             `[NotificationManager] Job ${outboxId} was already claimed by background worker or another runner. ` +
@@ -382,7 +393,7 @@ export class NotificationManager {
           continue;
         }
 
-        const execResult = await notificationOutbox.executeJob(claimedJob, provider, preferences?.push_subscription);
+        const execResult = await this.outbox.executeJob(claimedJob, provider, preferences?.push_subscription);
         results.push(execResult);
       } catch (sendErr: any) {
         console.error(`[NotificationManager] Error processing outbox for ${channel}:`, sendErr.message);
@@ -404,7 +415,7 @@ export class NotificationManager {
     const anySuccess = results.some(r => r.success);
     const finalStatus = hasLiveExternal ? 'delivered' : (hasHeld ? 'queued' : (anySuccess ? 'sent' : 'failed'));
 
-    await supabaseAdmin
+    await this.client
       .from('notifications')
       .update({ status: finalStatus })
       .eq('id', notificationId);

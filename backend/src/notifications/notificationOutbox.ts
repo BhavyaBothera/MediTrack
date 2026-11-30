@@ -25,6 +25,7 @@ export interface OutboxMetadata {
   last_error?: string;
   hold_reason?: string | null;
   provider_response?: any;
+  isSynthetic?: boolean;
   isTestMode?: boolean;
   syntheticFixture?: boolean;
   duplicateAttempt?: boolean;
@@ -44,15 +45,18 @@ export interface EnqueueOutboxParams {
   maxAttempts?: number;
   holdUntil?: Date | null;
   holdReason?: string | null;
+  isSynthetic?: boolean;
   metadata?: Record<string, any>;
 }
 
 export class NotificationOutbox {
   private workerId: string;
+  private client: any;
   private inFlightEnqueueMutex: Map<string, Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }>> = new Map();
 
-  constructor(customWorkerId?: string) {
+  constructor(customWorkerId?: string, customClient?: any) {
     this.workerId = customWorkerId || `worker_${process.pid}_${Math.random().toString(36).substring(2, 9)}`;
+    this.client = customClient || supabaseAdmin;
   }
 
   public getWorkerId(): string {
@@ -116,7 +120,7 @@ export class NotificationOutbox {
     const nextRetryAt = params.holdUntil ? params.holdUntil.toISOString() : nowIso;
 
     // 1. Check if a delivery log with this exact idempotency key already exists
-    const { data: existingLog, error: checkErr } = await supabaseAdmin
+    const { data: existingLog, error: checkErr } = await this.client
       .from('notification_delivery_logs')
       .select('id, status, provider_response')
       .eq('idempotency_key', params.idempotencyKey)
@@ -145,6 +149,13 @@ export class NotificationOutbox {
       };
     }
 
+    const isSynthetic = Boolean(
+      params.isSynthetic ||
+      params.metadata?.isSynthetic ||
+      params.metadata?.isTestMode ||
+      params.metadata?.syntheticFixture
+    );
+
     const initialMetadata: OutboxMetadata = {
       outbox_state: 'queued',
       idempotency_key: params.idempotencyKey,
@@ -152,6 +163,9 @@ export class NotificationOutbox {
       max_attempts: maxAttempts,
       next_retry_at: nextRetryAt,
       hold_reason: params.holdReason || null,
+      isSynthetic,
+      isTestMode: isSynthetic,
+      syntheticFixture: Boolean(params.metadata?.syntheticFixture),
     };
 
     const insertPayload: any = {
@@ -165,7 +179,7 @@ export class NotificationOutbox {
     };
 
     // 2. Perform atomic insert with database-enforced idempotency_key constraint
-    const { data: inserted, error } = await supabaseAdmin
+    const { data: inserted, error } = await this.client
       .from('notification_delivery_logs')
       .insert(insertPayload)
       .select('id')
@@ -181,7 +195,7 @@ export class NotificationOutbox {
 
       if (isUniqueConflict) {
         // Concurrent worker won race; safely retrieve the existing record using exact idempotency_key
-        const { data: existingConflict, error: conflictErr } = await supabaseAdmin
+        const { data: existingConflict, error: conflictErr } = await this.client
           .from('notification_delivery_logs')
           .select('id, status, provider_response')
           .eq('idempotency_key', params.idempotencyKey)
@@ -240,7 +254,7 @@ export class NotificationOutbox {
     const claimToken = crypto.randomUUID();
 
     // 1. Fetch current job to get metadata and notification relation
-    const { data: job, error: fetchErr } = await supabaseAdmin
+    const { data: job, error: fetchErr } = await this.client
       .from('notification_delivery_logs')
       .select(`
         id,
@@ -283,11 +297,12 @@ export class NotificationOutbox {
       processing_started_at: nowIso,
       worker_id: this.workerId,
       claim_token: claimToken,
+      isSynthetic: Boolean(meta.isSynthetic || meta.isTestMode || meta.syntheticFixture),
     };
 
     // 2. Atomic conditional CAS update:
     // Requires id, status: 'pending', exact idempotency_key, and outbox_state: 'queued'
-    const { data: claimed, error: claimErr } = await supabaseAdmin
+    const { data: claimed, error: claimErr } = await this.client
       .from('notification_delivery_logs')
       .update({
         provider_response: updatedMeta,
@@ -325,7 +340,7 @@ export class NotificationOutbox {
   async claimBatch(limit = 20): Promise<any[]> {
     const nowIso = new Date().toISOString();
 
-    const { data: pendingLogs, error } = await supabaseAdmin
+    const { data: pendingLogs, error } = await this.client
       .from('notification_delivery_logs')
       .select(`
         id,
@@ -358,16 +373,6 @@ export class NotificationOutbox {
       const meta = log.provider_response as OutboxMetadata | null;
       if (!meta) continue;
 
-      // Test isolation: strictly exclude synthetic fixtures and simulated test mode logs
-      if (
-        log.status === 'simulated_test_mode' ||
-        (meta as any).isTestMode === true ||
-        (meta as any).syntheticFixture === true ||
-        (meta as any).duplicateAttempt === true
-      ) {
-        continue;
-      }
-
       const state = meta.outbox_state;
       // Only process queued or retry_scheduled items whose scheduled time has arrived
       if (state !== 'queued' && state !== 'retry_scheduled') continue;
@@ -375,6 +380,11 @@ export class NotificationOutbox {
 
       // Generate a unique cryptographic fencing token for this claim
       const claimToken = crypto.randomUUID();
+      const isSynthetic = Boolean(
+        meta.isSynthetic === true ||
+        meta.isTestMode === true ||
+        (meta as any).syntheticFixture === true
+      );
 
       const updatedMeta: OutboxMetadata = {
         ...meta,
@@ -382,10 +392,12 @@ export class NotificationOutbox {
         processing_started_at: nowIso,
         worker_id: this.workerId,
         claim_token: claimToken,
+        isSynthetic,
+        isTestMode: isSynthetic,
       };
 
       // Atomic conditional update to claim job using Postgres JSON containment compare-and-swap
-      const { data: claimed, error: claimErr } = await supabaseAdmin
+      const { data: claimed, error: claimErr } = await this.client
         .from('notification_delivery_logs')
         .update({
           provider_response: updatedMeta,
@@ -426,7 +438,7 @@ export class NotificationOutbox {
 
       let pushSubscription: any = undefined;
       if (job.channel === 'push' && job.notification?.recipient_id) {
-        const { data: prefs } = await supabaseAdmin
+        const { data: prefs } = await this.client
           .from('notification_preferences')
           .select('push_subscription')
           .eq('user_id', job.notification.recipient_id)
@@ -462,23 +474,20 @@ export class NotificationOutbox {
     const meta = job.provider_response as OutboxMetadata;
     const notif = job.notification;
     const recipient = job.recipient_address || '';
-    const notifTitle = notif?.title || '';
 
     // Enforce test-only notification dispatch isolation:
     // Synthetic test notifications must never enter live email, SMS, WhatsApp, or push delivery pipelines.
-    const isTestModeJob =
-      job.status === 'simulated_test_mode' ||
+    // Classification relies STRICTLY on explicit, trusted, per-notification test metadata (isSynthetic).
+    // TEST_EXECUTION_AUTHORIZED=true, in-app read status, and user-controlled strings (titles, emails)
+    // are NEVER used as security boundaries.
+    const isExplicitlySynthetic = Boolean(
+      meta?.isSynthetic === true ||
       meta?.isTestMode === true ||
       (meta as any)?.syntheticFixture === true ||
-      (meta as any)?.duplicateAttempt === true ||
-      recipient.endsWith('.test') ||
-      recipient.includes('@meditrack.test') ||
-      notifTitle.includes('[TEST ONLY') ||
-      notif?.status === 'read' ||
-      process.env.TEST_EXECUTION_AUTHORIZED === 'true' ||
-      !provider.isConfigured();
+      job.is_synthetic === true
+    );
 
-    if (isTestModeJob) {
+    if (isExplicitlySynthetic) {
       const attempts = (meta?.attempts || 0) + 1;
       const claimToken = meta?.claim_token;
 
@@ -486,14 +495,17 @@ export class NotificationOutbox {
         ...meta,
         outbox_state: 'delivered',
         attempts,
+        isSynthetic: true,
+        isTestMode: true,
         provider_response: {
+          isSynthetic: true,
           isTestMode: true,
           mode: 'isolated_test_simulation',
           suppressed_external_dispatch: true,
         },
       };
 
-      let updateQuery = supabaseAdmin
+      let updateQuery = this.client
         .from('notification_delivery_logs')
         .update({
           status: 'simulated_test_mode',
@@ -516,15 +528,6 @@ export class NotificationOutbox {
       const { data: updatedRows, error: updateErr } = await updateQuery.select('id');
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {
-        if ((meta as any)?.syntheticFixture === true) {
-          return {
-            channel: job.channel,
-            success: true,
-            isTestMode: true,
-            recipientAddress: recipient,
-            providerResponse: { mode: 'isolated_test_simulation', suppressed_external_dispatch: true, unpersisted_fixture: true },
-          };
-        }
         return {
           channel: job.channel,
           success: false,
@@ -533,7 +536,7 @@ export class NotificationOutbox {
         };
       }
 
-      await supabaseAdmin
+      await this.client
         .from('notifications')
         .update({ status: 'sent' })
         .eq('id', job.notification_id);
@@ -543,13 +546,28 @@ export class NotificationOutbox {
         success: true,
         isTestMode: true,
         recipientAddress: recipient,
-        providerResponse: { mode: 'isolated_test_simulation', suppressed_external_dispatch: true },
+        providerResponse: {
+          mode: 'isolated_test_simulation',
+          isSynthetic: true,
+          suppressed_external_dispatch: true,
+        },
       };
     }
 
+    // Normal production / live delivery path
     const attempts = (meta.attempts || 0) + 1;
     const maxAttempts = meta.max_attempts || 3;
     const claimToken = meta.claim_token;
+
+    if (!provider.isConfigured()) {
+      return await this.handleJobFailure(
+        job,
+        meta,
+        attempts,
+        maxAttempts,
+        `Provider ${job.channel} is not configured`
+      );
+    }
 
     const payload: NotificationPayload = {
       notificationId: job.notification_id,
@@ -574,11 +592,13 @@ export class NotificationOutbox {
           ...meta,
           outbox_state: 'delivered',
           attempts,
+          isSynthetic: false,
+          isTestMode: false,
           provider_response: result.providerResponse,
         };
 
         // Conditional CAS update: requires claim_token, worker_id, and outbox_state: 'processing'
-        let updateQuery = supabaseAdmin
+        let updateQuery = this.client
           .from('notification_delivery_logs')
           .update({
             status: result.isTestMode ? 'simulated_test_mode' : 'delivered',
@@ -617,7 +637,7 @@ export class NotificationOutbox {
         // Live external delivery updates status to 'delivered'.
         // Simulated external test mode updates status to 'sent' (NOT 'delivered').
         const parentStatus = result.isTestMode ? 'sent' : 'delivered';
-        await supabaseAdmin
+        await this.client
           .from('notifications')
           .update({ status: parentStatus })
           .eq('id', job.notification_id);
@@ -641,6 +661,7 @@ export class NotificationOutbox {
     errorMessage: string
   ): Promise<DeliveryResult> {
     const claimToken = meta.claim_token;
+    const isSynthetic = Boolean(meta.isSynthetic === true || meta.isTestMode === true || (meta as any).syntheticFixture === true);
 
     if (attempts < maxAttempts) {
       // Bounded exponential backoff: base 2s * 2^(attempts-1), capped at 5 minutes
@@ -653,9 +674,11 @@ export class NotificationOutbox {
         attempts,
         next_retry_at: nextRetryAt,
         last_error: errorMessage,
+        isSynthetic,
+        isTestMode: isSynthetic,
       };
 
-      let updateQuery = supabaseAdmin
+      let updateQuery = this.client
         .from('notification_delivery_logs')
         .update({
           status: 'pending',
@@ -680,7 +703,7 @@ export class NotificationOutbox {
         return {
           channel: job.channel,
           success: false,
-          isTestMode: false,
+          isTestMode: isSynthetic,
           error: 'Fenced out: job ownership expired or claimed by another worker',
         };
       }
@@ -693,7 +716,7 @@ export class NotificationOutbox {
       return {
         channel: job.channel,
         success: false,
-        isTestMode: false,
+        isTestMode: isSynthetic,
         error: `Attempt ${attempts}/${maxAttempts} failed: ${errorMessage}. Scheduled retry at ${nextRetryAt}`,
       };
     } else {
@@ -703,9 +726,11 @@ export class NotificationOutbox {
         outbox_state: 'dead_letter',
         attempts,
         last_error: errorMessage,
+        isSynthetic,
+        isTestMode: isSynthetic,
       };
 
-      let updateQuery = supabaseAdmin
+      let updateQuery = this.client
         .from('notification_delivery_logs')
         .update({
           status: 'failed',
@@ -730,12 +755,12 @@ export class NotificationOutbox {
         return {
           channel: job.channel,
           success: false,
-          isTestMode: false,
+          isTestMode: isSynthetic,
           error: 'Fenced out: job ownership expired or claimed by another worker',
         };
       }
 
-      await supabaseAdmin
+      await this.client
         .from('notifications')
         .update({ status: 'failed' })
         .eq('id', job.notification_id);
@@ -747,7 +772,7 @@ export class NotificationOutbox {
       return {
         channel: job.channel,
         success: false,
-        isTestMode: false,
+        isTestMode: isSynthetic,
         error: `Dead Letter: Exhausted ${attempts} attempts. ${errorMessage}`,
       };
     }
@@ -774,7 +799,7 @@ export class NotificationOutbox {
   async recoverCrashedJobs(stallTimeoutMs = 120000): Promise<number> {
     const stallThresholdIso = new Date(Date.now() - stallTimeoutMs).toISOString();
 
-    const { data: processingLogs, error } = await supabaseAdmin
+    const { data: processingLogs, error } = await this.client
       .from('notification_delivery_logs')
       .select('id, status, provider_response')
       .eq('status', 'pending');
@@ -789,20 +814,12 @@ export class NotificationOutbox {
       const meta = log.provider_response as OutboxMetadata | null;
       if (!meta || meta.outbox_state !== 'processing') continue;
 
-      // Test isolation: exclude synthetic fixtures and simulated test mode from crash recovery
-      if (
-        log.status === 'simulated_test_mode' ||
-        (meta as any).isTestMode === true ||
-        (meta as any).syntheticFixture === true
-      ) {
-        continue;
-      }
-
       if (meta.processing_started_at && meta.processing_started_at <= stallThresholdIso) {
         const currentClaimToken = meta.claim_token;
         const currentWorkerId = meta.worker_id;
         const recoveryAttempts = (meta.recovery_attempts || 0) + 1;
         const nowIso = new Date().toISOString();
+        const isSynthetic = Boolean(meta.isSynthetic === true || meta.isTestMode === true || (meta as any).syntheticFixture === true);
 
         console.warn(
           `[NotificationOutbox] Worker crash recovery: Reclaiming stalled job ${log.id} ` +
@@ -818,10 +835,12 @@ export class NotificationOutbox {
           last_recovery_at: nowIso,
           last_recovery_worker: this.workerId,
           last_error: `Recovered after worker stall / timeout (Previous Worker: ${currentWorkerId || 'unknown'}, Claim Token: ${currentClaimToken || 'none'})`,
+          isSynthetic,
+          isTestMode: isSynthetic,
         };
 
         // Conditional CAS update requiring exact current state, worker_id, and claim_token
-        let recoverQuery = supabaseAdmin
+        let recoverQuery = this.client
           .from('notification_delivery_logs')
           .update({
             provider_response: recoveredMeta,

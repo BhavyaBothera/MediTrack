@@ -190,64 +190,108 @@ export function validateAndExtractSupabaseUrl(
   // =========================================================================
   // Policy 2: Application Runtime Policy
   // =========================================================================
-  // Application runtime requires an explicitly configured expected project reference
-  const expectedRef = (
-    options?.expectedProjectRef !== undefined
-      ? options.expectedProjectRef
-      : (process.env.SUPABASE_PROJECT_REF ||
-         env.SUPABASE_PROJECT_REF ||
-         (isProd
-           ? (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF)
-           : (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF)))
-  )?.trim();
+  if (isProd) {
+    // 1. In production mode (NODE_ENV=production), require a non-empty, valid PRODUCTION_PROJECT_REF
+    const prodRef = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '').trim();
 
-  if (!expectedRef || expectedRef === '') {
-    throw new Error(
-      `[CONFIGURATION REJECTION] No expected Supabase project reference configured for application runtime. ` +
-      `An explicit expected project reference is required before initializing Supabase clients ` +
-      `(configure SUPABASE_PROJECT_REF, or APPROVED_TEST_PROJECT_REF / PRODUCTION_PROJECT_REF).`
-    );
-  }
+    if (!prodRef) {
+      throw new Error(
+        `[CONFIGURATION REJECTION] In production mode (NODE_ENV=production), PRODUCTION_PROJECT_REF is strictly required and cannot be empty. ` +
+        `SUPABASE_PROJECT_REF or APPROVED_TEST_PROJECT_REF cannot substitute for the production reference.`
+      );
+    }
 
-  // Validate format of expected project ref
-  if (!/^[a-z0-9_-]+$/i.test(expectedRef)) {
-    throw new Error(
-      `[CONFIGURATION REJECTION] Malformed expected Supabase project reference ("${expectedRef}"). Must be alphanumeric.`
-    );
-  }
+    if (!/^[a-z0-9_-]+$/i.test(prodRef)) {
+      throw new Error(
+        `[CONFIGURATION REJECTION] Malformed PRODUCTION_PROJECT_REF ("${prodRef}"). Must be alphanumeric.`
+      );
+    }
 
-  // Target database must exactly match expected project reference
-  if (currentProjectRef.toLowerCase() !== expectedRef.toLowerCase()) {
-    throw new Error(
-      `[DATABASE TARGET MISMATCH] Database project "${currentProjectRef}" in SUPABASE_URL ` +
-      `does not match explicitly configured expected project reference ("${expectedRef}").`
-    );
-  }
+    // 2. Reject if SUPABASE_PROJECT_REF is configured and mismatches PRODUCTION_PROJECT_REF
+    const configuredSupabaseRef = (process.env.SUPABASE_PROJECT_REF || env.SUPABASE_PROJECT_REF || '').trim();
+    if (configuredSupabaseRef && configuredSupabaseRef.toLowerCase() !== prodRef.toLowerCase()) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Configured SUPABASE_PROJECT_REF ("${configuredSupabaseRef}") ` +
+        `does not match PRODUCTION_PROJECT_REF ("${prodRef}") in production mode. ` +
+        `SUPABASE_PROJECT_REF cannot substitute for or override PRODUCTION_PROJECT_REF in production.`
+      );
+    }
 
-  // In non-production, connecting to production database is strictly prohibited
-  if (isDesignatedProduction) {
-    if (!isProd) {
+    // 3. Reject if options.expectedProjectRef was explicitly passed and mismatches PRODUCTION_PROJECT_REF
+    if (options?.expectedProjectRef !== undefined) {
+      const explicitExpected = options.expectedProjectRef.trim();
+      if (!explicitExpected) {
+        throw new Error(
+          `[CONFIGURATION REJECTION] In production mode (NODE_ENV=production), expectedProjectRef cannot be empty. ` +
+          `It must match PRODUCTION_PROJECT_REF ("${prodRef}").`
+        );
+      }
+      if (explicitExpected.toLowerCase() !== prodRef.toLowerCase()) {
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Explicit expectedProjectRef ("${explicitExpected}") ` +
+          `does not match PRODUCTION_PROJECT_REF ("${prodRef}") in production mode.`
+        );
+      }
+    }
+
+    // 4. Require the URL hostname's project reference to match PRODUCTION_PROJECT_REF exactly
+    if (currentProjectRef.toLowerCase() !== prodRef.toLowerCase()) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Database project "${currentProjectRef}" in SUPABASE_URL ` +
+        `does not match required production target PRODUCTION_PROJECT_REF ("${prodRef}").`
+      );
+    }
+  } else {
+    // Non-production mode (development / test application runtime)
+    // 1. In non-production, connecting to production database is strictly prohibited
+    if (isDesignatedProduction) {
       throw new Error(
         `[CRITICAL DATABASE GUARD REJECTION] Target database "${currentProjectRef}" in SUPABASE_URL is explicitly designated as PRODUCTION, ` +
         `but current environment (NODE_ENV=${currentEnv}) is NOT production. Refusing to connect non-production application to production database.`
       );
     }
-    // In production environment (NODE_ENV=production), connecting to configured production project is permitted
-  } else if (isProd && productionRefs.length > 0) {
-    // In production environment, connecting to non-production target when production ref is configured is rejected
-    throw new Error(
-      `[CRITICAL DATABASE GUARD REJECTION] Application is running in PRODUCTION mode (NODE_ENV=production), ` +
-      `but target database "${currentProjectRef}" is not in configured PRODUCTION_PROJECT_REF ([${productionRefs.join(', ')}]).`
-    );
-  }
 
-  // Validate against approved test reference list if explicitly provided in options
-  if (options?.approvedProjectRefs && options.approvedProjectRefs.length > 0) {
-    const approvedList = options.approvedProjectRefs.map(r => r.toLowerCase());
-    if (!approvedList.includes(currentProjectRef.toLowerCase())) {
+    // 2. Non-production requires an explicitly configured expected project reference
+    const expectedRef = (
+      options?.expectedProjectRef !== undefined
+        ? options.expectedProjectRef
+        : (process.env.SUPABASE_PROJECT_REF ||
+           env.SUPABASE_PROJECT_REF ||
+           process.env.APPROVED_TEST_PROJECT_REF ||
+           env.APPROVED_TEST_PROJECT_REF)
+    )?.trim();
+
+    if (!expectedRef || expectedRef === '') {
       throw new Error(
-        `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${approvedList.join(', ')}]).`
+        `[CONFIGURATION REJECTION] No expected Supabase project reference configured for application runtime. ` +
+        `An explicit expected project reference is required before initializing Supabase clients ` +
+        `(configure SUPABASE_PROJECT_REF, or APPROVED_TEST_PROJECT_REF).`
       );
+    }
+
+    // Validate format of expected project ref
+    if (!/^[a-z0-9_-]+$/i.test(expectedRef)) {
+      throw new Error(
+        `[CONFIGURATION REJECTION] Malformed expected Supabase project reference ("${expectedRef}"). Must be alphanumeric.`
+      );
+    }
+
+    // Target database must exactly match expected project reference
+    if (currentProjectRef.toLowerCase() !== expectedRef.toLowerCase()) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Database project "${currentProjectRef}" in SUPABASE_URL ` +
+        `does not match explicitly configured expected project reference ("${expectedRef}").`
+      );
+    }
+
+    // Validate against approved test reference list if explicitly provided in options
+    if (options?.approvedProjectRefs && options.approvedProjectRefs.length > 0) {
+      const approvedList = options.approvedProjectRefs.map(r => r.toLowerCase());
+      if (!approvedList.includes(currentProjectRef.toLowerCase())) {
+        throw new Error(
+          `[DATABASE TARGET REJECTION] Database project "${currentProjectRef}" extracted from SUPABASE_URL is NOT in the approved test database list ([${approvedList.join(', ')}]).`
+        );
+      }
     }
   }
 

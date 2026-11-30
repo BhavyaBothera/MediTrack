@@ -21,19 +21,41 @@ if (!env.SUPABASE_ANON_KEY) {
 
 // Security Invariant 2: Explicit runtime project reference validation BEFORE initializing any Supabase client.
 // Guarantees service-role credentials and keys are never sent to unapproved, arbitrary, or mismatched hosts.
-const expectedProjectRef = (
-  process.env.SUPABASE_PROJECT_REF ||
-  env.SUPABASE_PROJECT_REF ||
-  (isProduction()
-    ? (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF)
-    : (process.env.APPROVED_TEST_PROJECT_REF || env.APPROVED_TEST_PROJECT_REF))
-)?.trim();
+const isProd = isProduction();
+let expectedProjectRef: string;
 
-if (!expectedProjectRef || expectedProjectRef === '') {
-  throw new Error(
-    '[CONFIGURATION REJECTION] Refusing to initialize Supabase clients: No expected Supabase project reference is configured. ' +
-    'Set SUPABASE_PROJECT_REF (or APPROVED_TEST_PROJECT_REF / PRODUCTION_PROJECT_REF) to explicitly identify the target database.'
-  );
+if (isProd) {
+  const prodRef = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '').trim();
+  if (!prodRef) {
+    throw new Error(
+      '[CONFIGURATION REJECTION] Refusing to initialize Supabase clients: In production mode (NODE_ENV=production), ' +
+      'PRODUCTION_PROJECT_REF is strictly required and cannot be empty. SUPABASE_PROJECT_REF or APPROVED_TEST_PROJECT_REF cannot substitute for the production reference.'
+    );
+  }
+  const configuredSupabaseRef = (process.env.SUPABASE_PROJECT_REF || env.SUPABASE_PROJECT_REF || '').trim();
+  if (configuredSupabaseRef && configuredSupabaseRef.toLowerCase() !== prodRef.toLowerCase()) {
+    throw new Error(
+      `[DATABASE TARGET MISMATCH] Refusing to initialize Supabase clients: Configured SUPABASE_PROJECT_REF ("${configuredSupabaseRef}") ` +
+      `does not match PRODUCTION_PROJECT_REF ("${prodRef}") in production mode. ` +
+      `SUPABASE_PROJECT_REF cannot substitute for or override PRODUCTION_PROJECT_REF in production.`
+    );
+  }
+  expectedProjectRef = prodRef;
+} else {
+  expectedProjectRef = (
+    process.env.SUPABASE_PROJECT_REF ||
+    env.SUPABASE_PROJECT_REF ||
+    process.env.APPROVED_TEST_PROJECT_REF ||
+    env.APPROVED_TEST_PROJECT_REF ||
+    ''
+  ).trim();
+
+  if (!expectedProjectRef) {
+    throw new Error(
+      '[CONFIGURATION REJECTION] Refusing to initialize Supabase clients: No expected Supabase project reference is configured. ' +
+      'Set SUPABASE_PROJECT_REF or APPROVED_TEST_PROJECT_REF to explicitly identify the target database.'
+    );
+  }
 }
 
 const { validatedUrl } = validateAndExtractSupabaseUrl(env.SUPABASE_URL, {

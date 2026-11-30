@@ -19,6 +19,102 @@ import {
   run
 } from './migrate';
 
+export interface CleanupFixturesParams {
+  deliveryLogIds?: string[];
+  notificationIds?: string[];
+  authUserId?: string;
+  client?: any;
+}
+
+export interface CleanupResult {
+  success: boolean;
+  cleanedCount: number;
+  errors: string[];
+}
+
+/**
+ * Deterministically cleans up synthetic test fixtures across all touched tables/resources.
+ * Fails closed and records granular resource-attributed error messages.
+ */
+export async function cleanupSyntheticTestFixtures(params: CleanupFixturesParams): Promise<CleanupResult> {
+  const client = params.client || supabaseAdmin;
+  const errors: string[] = [];
+  let cleanedCount = 0;
+
+  // 1. Clean up delivery logs
+  if (params.deliveryLogIds && params.deliveryLogIds.length > 0) {
+    for (const logId of params.deliveryLogIds) {
+      try {
+        const { error } = await client.from('notification_delivery_logs').delete().eq('id', logId);
+        if (error) {
+          errors.push(`[RESOURCE: delivery_log] Failed deleting log ${logId}: ${error.message}`);
+        } else {
+          cleanedCount++;
+        }
+      } catch (e: any) {
+        errors.push(`[RESOURCE: delivery_log] Exception deleting log ${logId}: ${e.message}`);
+      }
+    }
+  }
+
+  // 2. Clean up notifications
+  if (params.notificationIds && params.notificationIds.length > 0) {
+    for (const notifId of params.notificationIds) {
+      try {
+        const { error } = await client.from('notifications').delete().eq('id', notifId);
+        if (error) {
+          errors.push(`[RESOURCE: notification] Failed deleting notification ${notifId}: ${error.message}`);
+        } else {
+          cleanedCount++;
+        }
+      } catch (e: any) {
+        errors.push(`[RESOURCE: notification] Exception deleting notification ${notifId}: ${e.message}`);
+      }
+    }
+  }
+
+  // 3. Clean up profile and auth user
+  if (params.authUserId) {
+    try {
+      const { error: profileErr } = await client.from('profiles').delete().eq('id', params.authUserId);
+      if (profileErr) {
+        errors.push(`[RESOURCE: profile] Failed deleting profile ${params.authUserId}: ${profileErr.message}`);
+      } else {
+        cleanedCount++;
+      }
+    } catch (e: any) {
+      errors.push(`[RESOURCE: profile] Exception deleting profile ${params.authUserId}: ${e.message}`);
+    }
+
+    try {
+      if (client.auth?.admin?.deleteUser) {
+        const { error: authErr } = await client.auth.admin.deleteUser(params.authUserId);
+        if (authErr) {
+          errors.push(`[RESOURCE: auth_user] Failed deleting auth user ${params.authUserId}: ${authErr.message}`);
+        } else {
+          cleanedCount++;
+        }
+      }
+    } catch (e: any) {
+      errors.push(`[RESOURCE: auth_user] Exception deleting auth user ${params.authUserId}: ${e.message}`);
+    }
+  }
+
+  return {
+    success: errors.length === 0,
+    cleanedCount,
+    errors,
+  };
+}
+
+export function restoreEnv(key: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+}
+
 assertSafeExecutionEnvironment('Migration Safety & Target Validation Test Suite');
 
 async function runMigrationSafetyTests() {
@@ -269,46 +365,140 @@ async function runMigrationSafetyTests() {
     }
   }
 
-  // Test 1.14: Application policy accepts explicitly configured production project when NODE_ENV=production
+  // Test 1.14a: Regression 1: Production + correct production ref -> allowed
   const prevEnv = process.env.NODE_ENV;
   const prevProdRef = process.env.PRODUCTION_PROJECT_REF;
+  const prevSupabaseRef = process.env.SUPABASE_PROJECT_REF;
+  const prevApprovedRef = process.env.APPROVED_TEST_PROJECT_REF;
+
   try {
     process.env.NODE_ENV = 'production';
     process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-project';
+    delete process.env.SUPABASE_PROJECT_REF;
     const prodValid = validateAndExtractSupabaseUrl('https://meditrack-prod-project.supabase.co', {
       policy: 'application',
       expectedProjectRef: 'meditrack-prod-project'
     });
     if (prodValid.projectRef === 'meditrack-prod-project') {
-      assertPass('URL Guard 1.14: Application policy permits explicitly configured production project when NODE_ENV=production');
+      assertPass('URL Guard 1.14a: Regression 1 - Production + correct production ref -> allowed');
     } else {
-      assertFail('URL Guard 1.14: Production project mismatch', JSON.stringify(prodValid));
+      assertFail('URL Guard 1.14a: Production project mismatch', JSON.stringify(prodValid));
     }
   } catch (err: any) {
-    assertFail('URL Guard 1.14: Legitimate production application initialization failed', err.message);
+    assertFail('URL Guard 1.14a: Legitimate production application initialization failed', err.message);
   } finally {
-    process.env.NODE_ENV = prevEnv;
-    process.env.PRODUCTION_PROJECT_REF = prevProdRef;
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
   }
 
-  // Test 1.15: Application policy rejects production project when NODE_ENV=development
+  // Test 1.14b: Regression 2: Production + missing production ref -> rejected
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.PRODUCTION_PROJECT_REF;
+    delete process.env.SUPABASE_PROJECT_REF;
+    validateAndExtractSupabaseUrl('https://meditrack-prod-project.supabase.co', {
+      policy: 'application'
+    });
+    assertFail('URL Guard 1.14b: Production without PRODUCTION_PROJECT_REF was not rejected');
+  } catch (err: any) {
+    if (err.message.includes('[CONFIGURATION REJECTION]') && err.message.includes('PRODUCTION_PROJECT_REF is strictly required')) {
+      assertPass('URL Guard 1.14b: Regression 2 - Production + missing production ref -> rejected');
+    } else {
+      assertFail('URL Guard 1.14b: Missing production ref rejection error', err.message);
+    }
+  } finally {
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+  }
+
+  // Test 1.14c: Regression 3: Production + mismatched SUPABASE_PROJECT_REF -> rejected
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-project';
+    process.env.SUPABASE_PROJECT_REF = 'mismatched-other-ref';
+    validateAndExtractSupabaseUrl('https://meditrack-prod-project.supabase.co', {
+      policy: 'application'
+    });
+    assertFail('URL Guard 1.14c: Production with mismatched SUPABASE_PROJECT_REF was not rejected');
+  } catch (err: any) {
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('does not match PRODUCTION_PROJECT_REF')) {
+      assertPass('URL Guard 1.14c: Regression 3 - Production + mismatched SUPABASE_PROJECT_REF -> rejected');
+    } else {
+      assertFail('URL Guard 1.14c: Mismatched SUPABASE_PROJECT_REF rejection error', err.message);
+    }
+  } finally {
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+  }
+
+  // Test 1.14d: Regression 4: Production + test project -> rejected
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-project';
+    delete process.env.SUPABASE_PROJECT_REF;
+    validateAndExtractSupabaseUrl(`https://${approvedRef}.supabase.co`, {
+      policy: 'application'
+    });
+    assertFail('URL Guard 1.14d: Production connecting to test project was not rejected');
+  } catch (err: any) {
+    if (err.message.includes('[DATABASE TARGET MISMATCH]') && err.message.includes('does not match required production target')) {
+      assertPass('URL Guard 1.14d: Regression 4 - Production + test project -> rejected');
+    } else {
+      assertFail('URL Guard 1.14d: Production connecting to test project error', err.message);
+    }
+  } finally {
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+  }
+
+  // Test 1.14e: Regression 5: Development + approved test project -> allowed
+  try {
+    process.env.NODE_ENV = 'development';
+    delete process.env.PRODUCTION_PROJECT_REF;
+    process.env.APPROVED_TEST_PROJECT_REF = approvedRef;
+    process.env.SUPABASE_PROJECT_REF = approvedRef;
+    const devValid = validateAndExtractSupabaseUrl(`https://${approvedRef}.supabase.co`, {
+      policy: 'application',
+      expectedProjectRef: approvedRef
+    });
+    if (devValid.projectRef === approvedRef) {
+      assertPass('URL Guard 1.14e: Regression 5 - Development + approved test project -> allowed');
+    } else {
+      assertFail('URL Guard 1.14e: Dev project mismatch', JSON.stringify(devValid));
+    }
+  } catch (err: any) {
+    assertFail('URL Guard 1.14e: Development connecting to approved test project failed', err.message);
+  } finally {
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('APPROVED_TEST_PROJECT_REF', prevApprovedRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+  }
+
+  // Test 1.14f: Regression 6: Development + production project -> rejected
   try {
     process.env.NODE_ENV = 'development';
     process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-project';
+    delete process.env.SUPABASE_PROJECT_REF;
     validateAndExtractSupabaseUrl('https://meditrack-prod-project.supabase.co', {
       policy: 'application',
       expectedProjectRef: 'meditrack-prod-project'
     });
-    assertFail('URL Guard 1.15: Dev mode connecting to production was not rejected');
+    assertFail('URL Guard 1.14f: Dev mode connecting to production was not rejected');
   } catch (err: any) {
     if (err.message.includes('[CRITICAL DATABASE GUARD REJECTION]') && err.message.includes('NOT production')) {
-      assertPass('URL Guard 1.15: Application policy rejects production project when NODE_ENV=development');
+      assertPass('URL Guard 1.14f: Regression 6 - Development + production project -> rejected');
     } else {
-      assertFail('URL Guard 1.15: Development connecting to production rejection', err.message);
+      assertFail('URL Guard 1.14f: Development connecting to production rejection', err.message);
     }
   } finally {
-    process.env.NODE_ENV = prevEnv;
-    process.env.PRODUCTION_PROJECT_REF = prevProdRef;
+    restoreEnv('NODE_ENV', prevEnv);
+    restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+    restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
   }
 
   // Test 1.16: Migration/test policy rejects production project even when NODE_ENV=production
@@ -1020,51 +1210,18 @@ async function runMigrationSafetyTests() {
     } catch (testErr: any) {
       assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
     } finally {
-      // Deterministic cleanup with rigorous error checking and resource attribution
-      for (const logId of insertedLogIds) {
-        try {
-          const { error: delLogErr } = await supabaseAdmin.from('notification_delivery_logs').delete().eq('id', logId);
-          if (delLogErr) {
-            cleanupErrors.push(`[RESOURCE: delivery_log] Failed deleting log ${logId}: ${delLogErr.message}`);
-          }
-        } catch (e: any) {
-          cleanupErrors.push(`[RESOURCE: delivery_log] Exception deleting log ${logId}: ${e.message}`);
-        }
-      }
-      if (testNotificationId) {
-        try {
-          const { error: delNotifErr } = await supabaseAdmin.from('notifications').delete().eq('id', testNotificationId);
-          if (delNotifErr) {
-            cleanupErrors.push(`[RESOURCE: notification] Failed deleting notification ${testNotificationId}: ${delNotifErr.message}`);
-          }
-        } catch (e: any) {
-          cleanupErrors.push(`[RESOURCE: notification] Exception deleting notification ${testNotificationId}: ${e.message}`);
-        }
-      }
-      if (createdAuthUserId) {
-        try {
-          const { error: delProfErr } = await supabaseAdmin.from('profiles').delete().eq('id', createdAuthUserId);
-          if (delProfErr) {
-            cleanupErrors.push(`[RESOURCE: profile] Failed deleting profile ${createdAuthUserId}: ${delProfErr.message}`);
-          }
-        } catch (e: any) {
-          cleanupErrors.push(`[RESOURCE: profile] Exception deleting profile ${createdAuthUserId}: ${e.message}`);
-        }
+      // Deterministic cleanup using production cleanup helper with rigorous resource attribution
+      const cleanupResult = await cleanupSyntheticTestFixtures({
+        deliveryLogIds: insertedLogIds,
+        notificationIds: testNotificationId ? [testNotificationId] : [],
+        authUserId: createdAuthUserId,
+        client: supabaseAdmin,
+      });
 
-        try {
-          const { error: delUserErr } = await supabaseAdmin.auth.admin.deleteUser(createdAuthUserId);
-          if (delUserErr) {
-            cleanupErrors.push(`[RESOURCE: auth_user] Failed deleting auth user ${createdAuthUserId}: ${delUserErr.message}`);
-          }
-        } catch (e: any) {
-          cleanupErrors.push(`[RESOURCE: auth_user] Exception deleting auth user ${createdAuthUserId}: ${e.message}`);
-        }
-      }
-
-      if (cleanupErrors.length > 0) {
-        console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupErrors.join('\n')}\n`);
-        assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupErrors.join('; '));
-      } else if (insertedLogIds.length > 0 || createdAuthUserId) {
+      if (!cleanupResult.success) {
+        console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupResult.errors.join('\n')}\n`);
+        assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupResult.errors.join('; '));
+      } else if (cleanupResult.cleanedCount > 0) {
         assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
       }
     }
@@ -1091,158 +1248,674 @@ async function runMigrationSafetyTests() {
   // =========================================================================
   console.log('\n--- SUITE 6: Automated Test Cleanup Hardening & Dispatch Isolation ---');
 
-  // Test 6.1: Cleanup tracking array captures all inserted delivery logs, including unexpected duplicate-insert successes
-  {
-    const trackingList: string[] = [];
-    const firstMockId = 'mock-log-id-001';
-    trackingList.push(firstMockId);
+  // Helper: Create an in-memory mock Supabase client for rigorous production function testing
+  function createMockSupabaseClient(initialData?: {
+    logs?: any[];
+    notifications?: any[];
+    profiles?: any[];
+    preferences?: any[];
+  }) {
+    const store = {
+      notification_delivery_logs: [...(initialData?.logs || [])],
+      notifications: [...(initialData?.notifications || [])],
+      profiles: [...(initialData?.profiles || [])],
+      notification_preferences: [...(initialData?.preferences || [])],
+    };
 
-    // Simulate unexpected second insert success
-    const secondMockSuccess = { data: { id: 'mock-log-id-002-duplicate' }, error: null };
-    if (secondMockSuccess.data?.id) {
-      trackingList.push(secondMockSuccess.data.id);
+    function createTableQuery(tableName: keyof typeof store) {
+      let filters: Array<(row: any) => boolean> = [];
+      let updateData: any = null;
+      let insertData: any = null;
+      let isDelete = false;
+      let limitCount: number | null = null;
+
+      const builder: any = {
+        select: (fields?: string) => builder,
+        eq: (column: string, value: any) => {
+          filters.push(row => row[column] === value);
+          return builder;
+        },
+        contains: (column: string, jsonSubset: Record<string, any>) => {
+          filters.push(row => {
+            const val = row[column];
+            if (!val || typeof val !== 'object') return false;
+            return Object.keys(jsonSubset).every(k => val[k] === jsonSubset[k]);
+          });
+          return builder;
+        },
+        limit: (n: number) => {
+          limitCount = n;
+          return builder;
+        },
+        insert: (payload: any) => {
+          insertData = payload;
+          return builder;
+        },
+        update: (payload: any) => {
+          updateData = payload;
+          return builder;
+        },
+        delete: () => {
+          isDelete = true;
+          return builder;
+        },
+        single: async () => {
+          const res = await builder.execute();
+          if (res.error) return { data: null, error: res.error };
+          const item = res.data && res.data.length > 0 ? res.data[0] : null;
+          if (!item) return { data: null, error: { message: 'Row not found', code: 'PGRST116' } };
+          return { data: item, error: null };
+        },
+        maybeSingle: async () => {
+          const res = await builder.execute();
+          if (res.error) return { data: null, error: res.error };
+          const item = res.data && res.data.length > 0 ? res.data[0] : null;
+          return { data: item, error: null };
+        },
+        execute: async () => {
+          const table = store[tableName] as any[];
+          if (insertData) {
+            const rows = Array.isArray(insertData) ? insertData : [insertData];
+            const inserted: any[] = [];
+            for (const r of rows) {
+              const newRow = { id: r.id || crypto.randomUUID(), ...r };
+              table.push(newRow);
+              inserted.push(newRow);
+            }
+            return { data: inserted, error: null };
+          }
+          if (isDelete) {
+            const toKeep = table.filter(r => !filters.every(f => f(r)));
+            const deleted = table.filter(r => filters.every(f => f(r)));
+            store[tableName] = toKeep as any;
+            return { data: deleted, error: null };
+          }
+          if (updateData) {
+            const updated: any[] = [];
+            for (let i = 0; i < table.length; i++) {
+              if (filters.every(f => f(table[i]))) {
+                table[i] = { ...table[i], ...updateData };
+                updated.push(table[i]);
+              }
+            }
+            return { data: updated, error: null };
+          }
+          let matching = table.filter(r => filters.every(f => f(r)));
+          if (limitCount !== null) {
+            matching = matching.slice(0, limitCount);
+          }
+          return { data: matching, error: null };
+        },
+        then: (resolve: any, reject: any) => builder.execute().then(resolve, reject),
+      };
+
+      return builder;
     }
 
-    if (trackingList.length === 2 && trackingList.includes('mock-log-id-001') && trackingList.includes('mock-log-id-002-duplicate')) {
-      assertPass('Cleanup Guard 6.1: Tracking array accurately captures all inserted delivery logs including unexpected duplicate inserts');
+    return {
+      from: (tableName: any) => createTableQuery(tableName),
+      auth: {
+        admin: {
+          deleteUser: async (id: string) => ({ error: null }),
+        },
+      },
+      _store: store,
+    };
+  }
+
+  // Test 6.1: Real cleanupSyntheticTestFixtures() successfully cleans all resource types
+  {
+    const mockClient = createMockSupabaseClient({
+      logs: [
+        { id: 'log-001', notification_id: 'notif-001' },
+        { id: 'log-002', notification_id: 'notif-001' },
+      ],
+      notifications: [{ id: 'notif-001', recipient_id: 'usr-001' }],
+      profiles: [{ id: 'usr-001', full_name: 'Synthetic Test User' }],
+    });
+
+    const cleanupResult = await cleanupSyntheticTestFixtures({
+      deliveryLogIds: ['log-001', 'log-002'],
+      notificationIds: ['notif-001'],
+      authUserId: 'usr-001',
+      client: mockClient,
+    });
+
+    if (
+      cleanupResult.success === true &&
+      cleanupResult.cleanedCount === 5 &&
+      mockClient._store.notification_delivery_logs.length === 0 &&
+      mockClient._store.notifications.length === 0 &&
+      mockClient._store.profiles.length === 0
+    ) {
+      assertPass('Cleanup Guard 6.1: Actual cleanupSyntheticTestFixtures() cleans delivery logs, notifications, profiles, and auth users');
     } else {
-      assertFail('Cleanup Guard 6.1: Tracking array failed to capture duplicate insert', JSON.stringify(trackingList));
+      assertFail('Cleanup Guard 6.1: cleanupSyntheticTestFixtures() failed to clean all resources', JSON.stringify(cleanupResult));
     }
   }
 
-  // Test 6.2: Cleanup failure simulation marks test as FAILED and includes resource type
+  // Test 6.2: Real cleanupSyntheticTestFixtures() accurately attributes errors to specific resource types and fails closed
   {
-    const simulatedCleanupErrors: string[] = [];
-    const simulatedLogErr = { message: 'relation locks held' };
-    const simulatedAuthErr = { message: 'auth service timeout' };
+    const failingMockClient: any = {
+      from: (tableName: string) => ({
+        delete: () => ({
+          eq: async () => ({
+            error: { message: `Database lock timeout on ${tableName}` },
+          }),
+        }),
+      }),
+      auth: {
+        admin: {
+          deleteUser: async () => ({
+            error: { message: 'Auth service network failure' },
+          }),
+        },
+      },
+    };
 
-    simulatedCleanupErrors.push(`[RESOURCE: delivery_log] Failed deleting log id-123: ${simulatedLogErr.message}`);
-    simulatedCleanupErrors.push(`[RESOURCE: auth_user] Failed deleting auth user usr-456: ${simulatedAuthErr.message}`);
+    const cleanupResult = await cleanupSyntheticTestFixtures({
+      deliveryLogIds: ['log-fail-1'],
+      notificationIds: ['notif-fail-1'],
+      authUserId: 'usr-fail-1',
+      client: failingMockClient,
+    });
 
-    const hasResourceAttribution = simulatedCleanupErrors.every(e => e.startsWith('[RESOURCE:'));
-    const combinedError = simulatedCleanupErrors.join('; ');
+    const hasLogAttribution = cleanupResult.errors.some(e => e.includes('[RESOURCE: delivery_log]'));
+    const hasNotifAttribution = cleanupResult.errors.some(e => e.includes('[RESOURCE: notification]'));
+    const hasProfileAttribution = cleanupResult.errors.some(e => e.includes('[RESOURCE: profile]'));
+    const hasAuthAttribution = cleanupResult.errors.some(e => e.includes('[RESOURCE: auth_user]'));
 
-    if (simulatedCleanupErrors.length === 2 && hasResourceAttribution && combinedError.includes('delivery_log') && combinedError.includes('auth_user')) {
-      assertPass('Cleanup Guard 6.2: Cleanup error collection correctly tags affected resource types and prevents silent success');
+    if (
+      cleanupResult.success === false &&
+      hasLogAttribution &&
+      hasNotifAttribution &&
+      hasProfileAttribution &&
+      hasAuthAttribution
+    ) {
+      assertPass('Cleanup Guard 6.2: cleanupSyntheticTestFixtures() accurately attributes errors to [RESOURCE: <type>] and returns failure');
     } else {
-      assertFail('Cleanup Guard 6.2: Resource type error attribution failed', combinedError);
+      assertFail('Cleanup Guard 6.2: Resource error attribution failed', JSON.stringify(cleanupResult));
     }
   }
 
-  // Test 6.3: Outbox executeJob suppresses external network dispatch for synthetic/test records
+  // Test 6.3: Normal notification delivered through mock provider even when TEST_EXECUTION_AUTHORIZED=true
+  {
+    const prevAuth = process.env.TEST_EXECUTION_AUTHORIZED;
+    try {
+      process.env.TEST_EXECUTION_AUTHORIZED = 'true';
+      const { NotificationOutbox } = await import('../notifications/notificationOutbox');
+
+      const mockClient = createMockSupabaseClient({
+        logs: [
+          {
+            id: 'log-normal-1',
+            status: 'pending',
+            provider_response: {
+              outbox_state: 'processing',
+              worker_id: 'worker-6-3',
+              claim_token: 'claim-token-6-3',
+              isSynthetic: false,
+              attempts: 0,
+              max_attempts: 3,
+            },
+          },
+        ],
+        notifications: [{ id: 'notif-normal-1', status: 'queued' }],
+      });
+
+      const testOutbox = new NotificationOutbox('worker-6-3', mockClient);
+
+      const callTracker = { providerCalled: false };
+      const mockExternalProvider: any = {
+        channelName: 'email',
+        isConfigured: () => true,
+        send: async (payload: any) => {
+          callTracker.providerCalled = true;
+          return {
+            channel: 'email',
+            success: true,
+            isTestMode: false,
+            recipientAddress: payload.recipientAddress,
+            providerResponse: { messageId: 'live-msg-123' },
+          };
+        },
+      };
+
+      const normalJob = {
+        id: 'log-normal-1',
+        notification_id: 'notif-normal-1',
+        channel: 'email',
+        recipient_address: 'legitimate_patient@clinic.org',
+        status: 'pending',
+        provider_response: {
+          outbox_state: 'processing',
+          worker_id: 'worker-6-3',
+          claim_token: 'claim-token-6-3',
+          isSynthetic: false,
+          attempts: 0,
+          max_attempts: 3,
+        },
+        notification: {
+          id: 'notif-normal-1',
+          recipient_id: 'user-normal-1',
+          patient_id: 'patient-normal-1',
+          type: 'initial_reminder',
+          title: 'Prescription Dose Reminder',
+          message: 'Take 1 pill of Aspirin',
+          severity: 'info',
+        },
+      };
+
+      const res = await testOutbox.executeJob(normalJob, mockExternalProvider);
+
+      const updatedLog = mockClient._store.notification_delivery_logs.find(l => l.id === 'log-normal-1');
+      const updatedNotif = mockClient._store.notifications.find(n => n.id === 'notif-normal-1');
+
+      if (
+        callTracker.providerCalled === true &&
+        res.success === true &&
+        res.isTestMode === false &&
+        updatedLog?.status === 'delivered' &&
+        updatedNotif?.status === 'delivered'
+      ) {
+        assertPass('Isolation Guard 6.3: Normal notification delivered through provider with status "delivered" even when TEST_EXECUTION_AUTHORIZED=true');
+      } else {
+        assertFail('Isolation Guard 6.3: Normal notification delivery failed', JSON.stringify({ providerCalled: callTracker.providerCalled, res, updatedLog, updatedNotif }));
+      }
+    } finally {
+      process.env.TEST_EXECUTION_AUTHORIZED = prevAuth;
+    }
+  }
+
+  // Test 6.4: Explicitly synthetic notification never invokes external provider
   {
     const { NotificationOutbox } = await import('../notifications/notificationOutbox');
-    const testOutbox = new NotificationOutbox('test_verifier_worker');
 
-    let providerCalled = false;
+    const mockClient = createMockSupabaseClient({
+      logs: [
+        {
+          id: 'log-synthetic-1',
+          status: 'pending',
+          provider_response: {
+            outbox_state: 'processing',
+            worker_id: 'worker-6-4',
+            claim_token: 'claim-token-6-4',
+            isSynthetic: true,
+            attempts: 0,
+            max_attempts: 3,
+          },
+        },
+      ],
+      notifications: [{ id: 'notif-synthetic-1', status: 'queued' }],
+    });
+
+    const testOutbox = new NotificationOutbox('worker-6-4', mockClient);
+
+    const callTracker = { providerCalled: false };
     const mockExternalProvider: any = {
       channelName: 'email',
       isConfigured: () => true,
       send: async () => {
-        providerCalled = true;
+        callTracker.providerCalled = true;
         return { channel: 'email', success: true, isTestMode: false };
-      }
+      },
     };
 
-    // Synthetic job fixture
     const syntheticJob = {
-      id: 'synthetic-job-001',
-      notification_id: 'notif-001',
+      id: 'log-synthetic-1',
+      notification_id: 'notif-synthetic-1',
       channel: 'email',
-      recipient_address: 'synthetic_patient_probe@meditrack.test',
+      recipient_address: 'live_looking_email@hospital.org',
       status: 'pending',
       provider_response: {
         outbox_state: 'processing',
-        idempotency_key: 'test_synthetic_key',
-        isTestMode: true,
-        syntheticFixture: true,
-        claim_token: 'mock-claim-token'
+        worker_id: 'worker-6-4',
+        claim_token: 'claim-token-6-4',
+        isSynthetic: true,
+        attempts: 0,
+        max_attempts: 3,
       },
       notification: {
-        id: 'notif-001',
-        title: '[TEST ONLY] Migration probe',
-        status: 'read'
-      }
+        id: 'notif-synthetic-1',
+        title: 'Ordinary Looking Reminder',
+        message: 'Normal message content',
+        severity: 'info',
+      },
     };
 
-    const deliveryResult = await testOutbox.executeJob(syntheticJob, mockExternalProvider);
+    const res = await testOutbox.executeJob(syntheticJob, mockExternalProvider);
 
-    if (deliveryResult.isTestMode === true && deliveryResult.success === true && providerCalled === false) {
-      assertPass('Isolation Guard 6.3: Outbox executeJob suppresses live provider dispatch for synthetic test records without network calls');
+    const updatedLog = mockClient._store.notification_delivery_logs.find(l => l.id === 'log-synthetic-1');
+    const updatedNotif = mockClient._store.notifications.find(n => n.id === 'notif-synthetic-1');
+
+    if (
+      callTracker.providerCalled === false &&
+      res.success === true &&
+      res.isTestMode === true &&
+      updatedLog?.status === 'simulated_test_mode' &&
+      updatedNotif?.status === 'sent'
+    ) {
+      assertPass('Isolation Guard 6.4: Explicitly synthetic notification never invokes external provider, log status is "simulated_test_mode", parent status is "sent"');
     } else {
-      assertFail('Isolation Guard 6.3: Synthetic record failed to suppress live provider dispatch', JSON.stringify({ providerCalled, deliveryResult }));
+      assertFail('Isolation Guard 6.4: Synthetic notification isolation failed', JSON.stringify({ providerCalled: callTracker.providerCalled, res, updatedLog, updatedNotif }));
     }
   }
 
-  // Test 6.4: Outbox claimBatch strictly excludes simulated_test_mode and synthetic test records
+  // Test 6.5: Synthetic status remains isolated after retry (handleJobFailure) and crash recovery (recoverCrashedJobs)
   {
-    const testRecords = [
-      { id: '1', status: 'simulated_test_mode', provider_response: { outbox_state: 'queued' } },
-      { id: '2', status: 'pending', provider_response: { outbox_state: 'queued', isTestMode: true } },
-      { id: '3', status: 'pending', provider_response: { outbox_state: 'queued', syntheticFixture: true } },
-      { id: '4', status: 'pending', provider_response: { outbox_state: 'queued', duplicateAttempt: true } },
-      { id: '5', status: 'pending', provider_response: { outbox_state: 'queued' } },
-    ];
+    const { NotificationOutbox } = await import('../notifications/notificationOutbox');
 
-    const eligibleForBatch = testRecords.filter(log => {
-      const meta = log.provider_response as any;
-      if (!meta) return false;
-      if (
-        log.status === 'simulated_test_mode' ||
-        meta.isTestMode === true ||
-        meta.syntheticFixture === true ||
-        meta.duplicateAttempt === true
-      ) {
-        return false;
-      }
-      return meta.outbox_state === 'queued';
+    // 1. Retry isolation verification
+    const mockClientRetry = createMockSupabaseClient({
+      logs: [
+        {
+          id: 'log-retry-1',
+          status: 'pending',
+          provider_response: {
+            outbox_state: 'processing',
+            worker_id: 'worker-retry',
+            claim_token: 'token-retry',
+            isSynthetic: true,
+            attempts: 0,
+            max_attempts: 3,
+          },
+        },
+      ],
+      notifications: [{ id: 'notif-retry-1', status: 'queued' }],
     });
 
-    if (eligibleForBatch.length === 1 && eligibleForBatch[0].id === '5') {
-      assertPass('Isolation Guard 6.4: Outbox claimBatch strictly excludes synthetic test records from batch claiming');
+    const retryOutbox = new NotificationOutbox('worker-retry', mockClientRetry);
+    const failingProvider: any = {
+      channelName: 'email',
+      isConfigured: () => false, // triggers handleJobFailure
+      send: async () => ({ channel: 'email', success: false, isTestMode: false, error: 'Provider down' }),
+    };
+
+    const failingJob = {
+      id: 'log-retry-1',
+      notification_id: 'notif-retry-1',
+      channel: 'email',
+      status: 'pending',
+      provider_response: {
+        outbox_state: 'processing',
+        worker_id: 'worker-retry',
+        claim_token: 'token-retry',
+        isSynthetic: true,
+        attempts: 0,
+        max_attempts: 3,
+      },
+      notification: { id: 'notif-retry-1' },
+    };
+
+    // Test handleJobFailure on synthetic job directly
+    await (retryOutbox as any).handleJobFailure(
+      failingJob,
+      failingJob.provider_response,
+      1,
+      3,
+      'Simulated delivery failure'
+    );
+    const retriedLog = mockClientRetry._store.notification_delivery_logs.find(l => l.id === 'log-retry-1');
+    const retryMeta = retriedLog?.provider_response;
+
+    // 2. Crash recovery isolation verification
+    const pastIso = new Date(Date.now() - 300000).toISOString();
+    const mockClientRecovery = createMockSupabaseClient({
+      logs: [
+        {
+          id: 'log-stalled-1',
+          status: 'pending',
+          provider_response: {
+            outbox_state: 'processing',
+            worker_id: 'dead_worker',
+            claim_token: 'old_claim_token',
+            processing_started_at: pastIso,
+            isSynthetic: true,
+            attempts: 1,
+            max_attempts: 3,
+          },
+        },
+      ],
+    });
+
+    const recoveryOutbox = new NotificationOutbox('recovery_worker_6_5', mockClientRecovery);
+    const recoveredCount = await recoveryOutbox.recoverCrashedJobs(120000);
+    const recoveredLog = mockClientRecovery._store.notification_delivery_logs.find(l => l.id === 'log-stalled-1');
+    const recoveredMeta = recoveredLog?.provider_response;
+
+    const retryIsolated = retryMeta?.outbox_state === 'retry_scheduled' && retryMeta?.isSynthetic === true;
+    const recoveryIsolated = recoveredCount === 1 && recoveredMeta?.outbox_state === 'retry_scheduled' && recoveredMeta?.isSynthetic === true;
+
+    if (retryIsolated && recoveryIsolated) {
+      assertPass('Isolation Guard 6.5: Synthetic status remains strictly isolated after retry and crash recovery');
     } else {
-      assertFail('Isolation Guard 6.4: Failed filtering synthetic records from batch claim', JSON.stringify(eligibleForBatch));
+      assertFail('Isolation Guard 6.5: Synthetic status leaked or lost after retry/recovery', JSON.stringify({ retryMeta, recoveredCount, recoveredMeta }));
     }
   }
 
-  // Test 6.5: Policy separation invariant - application runtime allows production target, migration runner forbids it
+  // Test 6.6: Legitimate notification with notif.status === 'read' is NOT suppressed and invokes provider
   {
-    const appPolicyAllowed = (() => {
-      try {
-        const prevEnv = process.env.NODE_ENV;
-        process.env.NODE_ENV = 'production';
-        process.env.PRODUCTION_PROJECT_REF = 'prod-db-target';
-        const res = validateAndExtractSupabaseUrl('https://prod-db-target.supabase.co', {
-          policy: 'application',
-          expectedProjectRef: 'prod-db-target'
-        });
-        process.env.NODE_ENV = prevEnv;
-        return res.projectRef === 'prod-db-target';
-      } catch {
-        return false;
-      }
-    })();
+    const { NotificationOutbox } = await import('../notifications/notificationOutbox');
 
-    const migrationPolicyForbidden = (() => {
-      try {
-        const prevEnv = process.env.NODE_ENV;
-        process.env.NODE_ENV = 'production';
-        process.env.PRODUCTION_PROJECT_REF = 'prod-db-target';
-        validateAndExtractSupabaseUrl('https://prod-db-target.supabase.co', {
-          policy: 'migration_test',
-          expectedProjectRef: 'prod-db-target'
-        });
-        process.env.NODE_ENV = prevEnv;
-        return false; // Should not reach here
-      } catch (err: any) {
-        return err.message.includes('[CRITICAL DATABASE GUARD REJECTION]');
-      }
-    })();
+    const mockClient = createMockSupabaseClient({
+      logs: [
+        {
+          id: 'log-read-1',
+          status: 'pending',
+          provider_response: {
+            outbox_state: 'processing',
+            worker_id: 'worker-6-6',
+            claim_token: 'claim-token-6-6',
+            isSynthetic: false,
+            attempts: 0,
+            max_attempts: 3,
+          },
+        },
+      ],
+      notifications: [{ id: 'notif-read-1', status: 'read' }],
+    });
 
-    if (appPolicyAllowed && migrationPolicyForbidden) {
-      assertPass('Policy Separation 6.5: Application permits configured production project; migration runner unconditionally forbids production');
+    const testOutbox = new NotificationOutbox('worker-6-6', mockClient);
+
+    const callTracker = { providerCalled: false };
+    const mockExternalProvider: any = {
+      channelName: 'email',
+      isConfigured: () => true,
+      send: async () => {
+        callTracker.providerCalled = true;
+        return { channel: 'email', success: true, isTestMode: false, providerResponse: { id: 'ext-read-1' } };
+      },
+    };
+
+    const readJob = {
+      id: 'log-read-1',
+      notification_id: 'notif-read-1',
+      channel: 'email',
+      recipient_address: 'read_user@hospital.org',
+      status: 'pending',
+      provider_response: {
+        outbox_state: 'processing',
+        worker_id: 'worker-6-6',
+        claim_token: 'claim-token-6-6',
+        isSynthetic: false,
+        attempts: 0,
+        max_attempts: 3,
+      },
+      notification: {
+        id: 'notif-read-1',
+        title: 'Important Clinic Alert',
+        status: 'read', // user read it in-app!
+      },
+    };
+
+    const res = await testOutbox.executeJob(readJob, mockExternalProvider);
+
+    if (callTracker.providerCalled === true && res.success === true && res.isTestMode === false) {
+      assertPass('Isolation Guard 6.6: Legitimate notification with notif.status === "read" is NOT suppressed and invokes provider');
     } else {
-      assertFail('Policy Separation 6.5: Invariant violation between application and migration policies', JSON.stringify({ appPolicyAllowed, migrationPolicyForbidden }));
+      assertFail('Isolation Guard 6.6: Read status erroneously suppressed delivery', JSON.stringify({ providerCalled: callTracker.providerCalled, res }));
+    }
+  }
+
+  // Test 6.7: Test actual claimBatch() method using NotificationOutbox instance
+  {
+    const { NotificationOutbox } = await import('../notifications/notificationOutbox');
+
+    const nowIso = new Date().toISOString();
+    const pastIso = new Date(Date.now() - 60000).toISOString();
+
+    const mockClient = createMockSupabaseClient({
+      logs: [
+        {
+          id: 'batch-log-1',
+          status: 'pending',
+          provider_response: { outbox_state: 'queued', attempts: 0 },
+        },
+        {
+          id: 'batch-log-2',
+          status: 'pending',
+          provider_response: { outbox_state: 'retry_scheduled', next_retry_at: pastIso, attempts: 1, isSynthetic: true },
+        },
+        {
+          id: 'batch-log-3',
+          status: 'pending',
+          provider_response: { outbox_state: 'processing', attempts: 1 },
+        },
+        {
+          id: 'batch-log-4',
+          status: 'delivered',
+          provider_response: { outbox_state: 'delivered', attempts: 1 },
+        },
+      ],
+    });
+
+    const batchWorker = new NotificationOutbox('test_batch_worker_6_7', mockClient);
+    const claimed = await batchWorker.claimBatch();
+
+    const allClaimedProcessing = claimed.every(c => c.provider_response?.outbox_state === 'processing');
+    const allHaveTokens = claimed.every(c => typeof c.provider_response?.claim_token === 'string');
+    const allHaveWorker = claimed.every(c => c.provider_response?.worker_id === 'test_batch_worker_6_7');
+    const preservedSynthetic = claimed.find(c => c.id === 'batch-log-2')?.provider_response?.isSynthetic === true;
+
+    if (
+      claimed.length === 2 &&
+      allClaimedProcessing &&
+      allHaveTokens &&
+      allHaveWorker &&
+      preservedSynthetic
+    ) {
+      assertPass('Isolation Guard 6.7: Actual claimBatch() atomically claims queued & scheduled jobs with fencing tokens and preserves metadata');
+    } else {
+      assertFail('Isolation Guard 6.7: claimBatch() failed to claim jobs with correct fencing tokens', JSON.stringify(claimed));
+    }
+  }
+
+  // Test 6.8: Test real metadata propagation from notifyUser() through enqueue and worker execution
+  {
+    const prevAuth = process.env.TEST_EXECUTION_AUTHORIZED;
+    try {
+      process.env.TEST_EXECUTION_AUTHORIZED = 'true';
+      const { NotificationManager } = await import('../notifications/notificationManager');
+      const { NotificationOutbox } = await import('../notifications/notificationOutbox');
+
+      const mockClient = createMockSupabaseClient({
+        profiles: [
+          { id: 'usr-meta-1', email: 'normal_patient@meditrack.org', full_name: 'Patient One', timezone: 'Asia/Kolkata' },
+        ],
+        preferences: [
+          { user_id: 'usr-meta-1', email_enabled: true },
+        ],
+      });
+
+      let enqueuedParams: any = null;
+      const customOutbox = new NotificationOutbox('worker-meta', mockClient);
+      const originalEnqueue = customOutbox.enqueue.bind(customOutbox);
+      customOutbox.enqueue = async (params: any) => {
+        enqueuedParams = params;
+        return originalEnqueue(params);
+      };
+
+      const manager = new NotificationManager(mockClient, customOutbox);
+
+      // Call notifyUser with explicit isSynthetic: true
+      await manager.notifyUser({
+        recipientId: 'usr-meta-1',
+        patientId: 'usr-meta-1',
+        type: 'initial_reminder',
+        title: 'Take your dose',
+        message: 'Dose message',
+        channelsOverride: ['email'],
+        isSynthetic: true,
+      });
+
+      const syntheticEnqueuedCorrectly = enqueuedParams?.isSynthetic === true;
+
+      // Call notifyUser without isSynthetic even though TEST_EXECUTION_AUTHORIZED=true is in process.env
+      await manager.notifyUser({
+        recipientId: 'usr-meta-1',
+        patientId: 'usr-meta-1',
+        type: 'initial_reminder',
+        title: 'Real reminder',
+        message: 'Real dose message',
+        channelsOverride: ['email'],
+        isSynthetic: false,
+      });
+
+      const normalEnqueuedCorrectly = enqueuedParams?.isSynthetic === false;
+
+      if (syntheticEnqueuedCorrectly && normalEnqueuedCorrectly) {
+        assertPass('Isolation Guard 6.8: Real metadata propagates from notifyUser() through enqueue; TEST_EXECUTION_AUTHORIZED does not override explicit metadata');
+      } else {
+        assertFail('Isolation Guard 6.8: Metadata propagation failed', JSON.stringify({ syntheticEnqueuedCorrectly, normalEnqueuedCorrectly, enqueuedParams }));
+      }
+    } finally {
+      process.env.TEST_EXECUTION_AUTHORIZED = prevAuth;
+    }
+  }
+
+  // Test 6.9: Policy separation invariant - application runtime allows production target, migration runner forbids it
+  {
+    const prevEnv = process.env.NODE_ENV;
+    const prevProdRef = process.env.PRODUCTION_PROJECT_REF;
+    const prevSupabaseRef = process.env.SUPABASE_PROJECT_REF;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.PRODUCTION_PROJECT_REF = 'prod-db-target';
+      delete process.env.SUPABASE_PROJECT_REF;
+
+      const appPolicyAllowed = (() => {
+        try {
+          const res = validateAndExtractSupabaseUrl('https://prod-db-target.supabase.co', {
+            policy: 'application',
+            expectedProjectRef: 'prod-db-target'
+          });
+          return res.projectRef === 'prod-db-target';
+        } catch {
+          return false;
+        }
+      })();
+
+      const migrationPolicyForbidden = (() => {
+        try {
+          validateAndExtractSupabaseUrl('https://prod-db-target.supabase.co', {
+            policy: 'migration_test',
+            expectedProjectRef: 'prod-db-target'
+          });
+          return false;
+        } catch (err: any) {
+          return err.message.includes('[CRITICAL DATABASE GUARD REJECTION]');
+        }
+      })();
+
+      if (appPolicyAllowed && migrationPolicyForbidden) {
+        assertPass('Policy Separation 6.9: Application permits configured production project; migration runner unconditionally forbids production');
+      } else {
+        assertFail('Policy Separation 6.9: Invariant violation between application and migration policies', JSON.stringify({ appPolicyAllowed, migrationPolicyForbidden }));
+      }
+    } finally {
+      restoreEnv('NODE_ENV', prevEnv);
+      restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
+      restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
     }
   }
 
