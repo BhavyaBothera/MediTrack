@@ -1,13 +1,31 @@
 import { supabaseAdmin } from '../config/supabase';
-import { notificationManager } from '../notifications/notificationManager';
+import { notificationManager, NotificationManager } from '../notifications/notificationManager';
+import {
+  TrustedSyntheticTestCapability,
+  isValidTrustedSyntheticCapability,
+} from '../notifications/syntheticTestBoundary';
 import { MedicineInventory, ScheduledDose } from '../types';
 
 export class InventoryService {
+  private client: any;
+  private notifier: NotificationManager;
+  private syntheticCapability?: TrustedSyntheticTestCapability;
+
+  constructor(deps?: {
+    client?: any;
+    notificationManager?: NotificationManager;
+    syntheticCapability?: TrustedSyntheticTestCapability;
+  }) {
+    this.client = deps?.client || supabaseAdmin;
+    this.notifier = deps?.notificationManager || notificationManager;
+    this.syntheticCapability = deps?.syntheticCapability;
+  }
+
   /**
    * Initializes or gets inventory record for a medicine
    */
   async getOrCreateInventory(medicineId: string, patientId: string, initialStock = 0, threshold = 10, unit = 'tablets'): Promise<MedicineInventory> {
-    const { data: existing } = await supabaseAdmin
+    const { data: existing } = await this.client
       .from('medicine_inventory')
       .select('*')
       .eq('medicine_id', medicineId)
@@ -15,7 +33,7 @@ export class InventoryService {
 
     if (existing) return existing;
 
-    const { data: created, error } = await supabaseAdmin
+    const { data: created, error } = await this.client
       .from('medicine_inventory')
       .insert({
         medicine_id: medicineId,
@@ -42,7 +60,7 @@ export class InventoryService {
     const idempotencyKey = `dose_deduction_${dose.id}`;
 
     // 1. Check if transaction already exists for this dose
-    const { data: existingTx } = await supabaseAdmin
+    const { data: existingTx } = await this.client
       .from('inventory_transactions')
       .select('id')
       .eq('idempotency_key', idempotencyKey)
@@ -54,7 +72,7 @@ export class InventoryService {
     }
 
     // 2. Fetch inventory record
-    const { data: inventory, error: invError } = await supabaseAdmin
+    const { data: inventory, error: invError } = await this.client
       .from('medicine_inventory')
       .select('*')
       .eq('medicine_id', dose.medicine_id)
@@ -75,7 +93,7 @@ export class InventoryService {
       const isLowStock = calculatedNewStock <= Number(inventory.low_stock_threshold);
 
       // Atomic conditional update at database level (optimistic lock on stock level)
-      const { data: updatedRows, error: updateError } = await supabaseAdmin
+      const { data: updatedRows, error: updateError } = await this.client
         .from('medicine_inventory')
         .update({
           current_stock: calculatedNewStock,
@@ -108,7 +126,7 @@ export class InventoryService {
     }
 
     // 3. Insert transaction log with unique idempotency key
-    const { error: txError } = await supabaseAdmin
+    const { error: txError } = await this.client
       .from('inventory_transactions')
       .insert({
         inventory_id: inventory.id,
@@ -159,7 +177,7 @@ export class InventoryService {
     }
 
     // Insert transaction
-    await supabaseAdmin.from('inventory_transactions').insert({
+    await this.client.from('inventory_transactions').insert({
       inventory_id: inv.id,
       medicine_id: params.medicineId,
       patient_id: params.patientId,
@@ -172,7 +190,7 @@ export class InventoryService {
 
     const isLowStock = newBalance <= (params.newThreshold || Number(inv.low_stock_threshold));
 
-    await supabaseAdmin
+    await this.client
       .from('medicine_inventory')
       .update({
         current_stock: newBalance,
@@ -190,7 +208,7 @@ export class InventoryService {
    * Trigger low-stock alerts to patient and primary caretakers
    */
   private async triggerLowStockAlert(patientId: string, medicineId: string, currentStock: number, unitName: string) {
-    const { data: med } = await supabaseAdmin
+    const { data: med } = await this.client
       .from('medicines')
       .select('name')
       .eq('id', medicineId)
@@ -199,8 +217,15 @@ export class InventoryService {
     const medName = med?.name || 'Medicine';
     const message = `LOW STOCK ALERT: ${medName} has only ${currentStock} ${unitName} remaining. Please refill soon.`;
 
+    const dispatch = async (payload: Parameters<NotificationManager['notifyUser']>[0]) => {
+      if (this.syntheticCapability && isValidTrustedSyntheticCapability(this.syntheticCapability)) {
+        return this.notifier.notifySyntheticTest(payload, this.syntheticCapability);
+      }
+      return this.notifier.notifyUser(payload);
+    };
+
     // Notify patient
-    await notificationManager.notifyUser({
+    await dispatch({
       recipientId: patientId,
       patientId,
       medicineId,
@@ -211,7 +236,7 @@ export class InventoryService {
     });
 
     // Notify authorized caretakers
-    const { data: caretakers } = await supabaseAdmin
+    const { data: caretakers } = await this.client
       .from('patient_caretaker_relationships')
       .select(`
         caretaker_id,
@@ -231,7 +256,7 @@ export class InventoryService {
         const perms = Array.isArray(rawPerms) ? rawPerms[0] : rawPerms;
         if (perms?.can_receive_stock_alerts) {
           notifiedCaretakers.add(c.caretaker_id);
-          await notificationManager.notifyUser({
+          await dispatch({
             recipientId: c.caretaker_id,
             patientId,
             medicineId,
@@ -249,8 +274,8 @@ export class InventoryService {
   /**
    * Get full inventory summary with calculated daily consumption and remaining days
    */
-  async getInventorySummary(patientId: string) {
-    const { data: items, error } = await supabaseAdmin
+  async getInventorySummary(patientId: string): Promise<any[]> {
+    const { data: items, error } = await this.client
       .from('medicine_inventory')
       .select(`
         *,
@@ -270,7 +295,7 @@ export class InventoryService {
     if (error || !items) return [];
 
     // Calculate daily consumption for each medicine from active schedules
-    const { data: schedules } = await supabaseAdmin
+    const { data: schedules } = await this.client
       .from('medication_schedules')
       .select('medicine_id, dose_quantity, days_of_week')
       .eq('patient_id', patientId)
@@ -285,7 +310,7 @@ export class InventoryService {
       }
     }
 
-    return items.map(item => {
+    return items.map((item: any) => {
       const dailyConsumption = consumptionMap[item.medicine_id] || 1;
       const remainingDays = dailyConsumption > 0 ? Math.floor(Number(item.current_stock) / dailyConsumption) : 999;
       return {

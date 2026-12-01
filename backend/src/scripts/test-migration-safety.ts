@@ -18,6 +18,16 @@ import {
   AppliedMigration,
   run
 } from './migrate';
+import { InAppProvider } from '../notifications/inAppProvider';
+import { NotificationProvider } from '../notifications/provider.interface';
+import {
+  activateRealProviderTripwire,
+  buildTrustedSyntheticOutboxFlags,
+  createSafeMockExternalProvider,
+  createTrustedSyntheticCapability,
+  deactivateRealProviderTripwire,
+} from '../notifications/syntheticTestBoundary';
+import { createMockSupabaseClient } from './helpers/mockSupabaseClient';
 
 export interface CleanupFixturesParams {
   deliveryLogIds?: string[];
@@ -1248,120 +1258,8 @@ async function runMigrationSafetyTests() {
   // =========================================================================
   console.log('\n--- SUITE 6: Automated Test Cleanup Hardening & Dispatch Isolation ---');
 
-  // Helper: Create an in-memory mock Supabase client for rigorous production function testing
-  function createMockSupabaseClient(initialData?: {
-    logs?: any[];
-    notifications?: any[];
-    profiles?: any[];
-    preferences?: any[];
-  }) {
-    const store = {
-      notification_delivery_logs: [...(initialData?.logs || [])],
-      notifications: [...(initialData?.notifications || [])],
-      profiles: [...(initialData?.profiles || [])],
-      notification_preferences: [...(initialData?.preferences || [])],
-    };
-
-    function createTableQuery(tableName: keyof typeof store) {
-      let filters: Array<(row: any) => boolean> = [];
-      let updateData: any = null;
-      let insertData: any = null;
-      let isDelete = false;
-      let limitCount: number | null = null;
-
-      const builder: any = {
-        select: (fields?: string) => builder,
-        eq: (column: string, value: any) => {
-          filters.push(row => row[column] === value);
-          return builder;
-        },
-        contains: (column: string, jsonSubset: Record<string, any>) => {
-          filters.push(row => {
-            const val = row[column];
-            if (!val || typeof val !== 'object') return false;
-            return Object.keys(jsonSubset).every(k => val[k] === jsonSubset[k]);
-          });
-          return builder;
-        },
-        limit: (n: number) => {
-          limitCount = n;
-          return builder;
-        },
-        insert: (payload: any) => {
-          insertData = payload;
-          return builder;
-        },
-        update: (payload: any) => {
-          updateData = payload;
-          return builder;
-        },
-        delete: () => {
-          isDelete = true;
-          return builder;
-        },
-        single: async () => {
-          const res = await builder.execute();
-          if (res.error) return { data: null, error: res.error };
-          const item = res.data && res.data.length > 0 ? res.data[0] : null;
-          if (!item) return { data: null, error: { message: 'Row not found', code: 'PGRST116' } };
-          return { data: item, error: null };
-        },
-        maybeSingle: async () => {
-          const res = await builder.execute();
-          if (res.error) return { data: null, error: res.error };
-          const item = res.data && res.data.length > 0 ? res.data[0] : null;
-          return { data: item, error: null };
-        },
-        execute: async () => {
-          const table = store[tableName] as any[];
-          if (insertData) {
-            const rows = Array.isArray(insertData) ? insertData : [insertData];
-            const inserted: any[] = [];
-            for (const r of rows) {
-              const newRow = { id: r.id || crypto.randomUUID(), ...r };
-              table.push(newRow);
-              inserted.push(newRow);
-            }
-            return { data: inserted, error: null };
-          }
-          if (isDelete) {
-            const toKeep = table.filter(r => !filters.every(f => f(r)));
-            const deleted = table.filter(r => filters.every(f => f(r)));
-            store[tableName] = toKeep as any;
-            return { data: deleted, error: null };
-          }
-          if (updateData) {
-            const updated: any[] = [];
-            for (let i = 0; i < table.length; i++) {
-              if (filters.every(f => f(table[i]))) {
-                table[i] = { ...table[i], ...updateData };
-                updated.push(table[i]);
-              }
-            }
-            return { data: updated, error: null };
-          }
-          let matching = table.filter(r => filters.every(f => f(r)));
-          if (limitCount !== null) {
-            matching = matching.slice(0, limitCount);
-          }
-          return { data: matching, error: null };
-        },
-        then: (resolve: any, reject: any) => builder.execute().then(resolve, reject),
-      };
-
-      return builder;
-    }
-
-    return {
-      from: (tableName: any) => createTableQuery(tableName),
-      auth: {
-        admin: {
-          deleteUser: async (id: string) => ({ error: null }),
-        },
-      },
-      _store: store,
-    };
-  }
+  activateRealProviderTripwire('test-migration-safety-suite-6');
+  const suite6Cap = createTrustedSyntheticCapability('test-migration-safety-suite-6');
 
   // Test 6.1: Real cleanupSyntheticTestFixtures() successfully cleans all resource types
   {
@@ -1449,9 +1347,11 @@ async function runMigrationSafetyTests() {
         logs: [
           {
             id: 'log-normal-1',
+            notification_id: 'notif-normal-1',
             status: 'pending',
             provider_response: {
               outbox_state: 'processing',
+              idempotency_key: 'k-normal-1',
               worker_id: 'worker-6-3',
               claim_token: 'claim-token-6-3',
               isSynthetic: false,
@@ -1463,23 +1363,8 @@ async function runMigrationSafetyTests() {
         notifications: [{ id: 'notif-normal-1', status: 'queued' }],
       });
 
-      const testOutbox = new NotificationOutbox('worker-6-3', mockClient);
-
-      const callTracker = { providerCalled: false };
-      const mockExternalProvider: any = {
-        channelName: 'email',
-        isConfigured: () => true,
-        send: async (payload: any) => {
-          callTracker.providerCalled = true;
-          return {
-            channel: 'email',
-            success: true,
-            isTestMode: false,
-            recipientAddress: payload.recipientAddress,
-            providerResponse: { messageId: 'live-msg-123' },
-          };
-        },
-      };
+      const testOutbox = new NotificationOutbox('worker-6-3', mockClient, { forbidLiveExternalProviders: true });
+      const mockExternalProvider = createSafeMockExternalProvider('email');
 
       const normalJob = {
         id: 'log-normal-1',
@@ -1487,14 +1372,7 @@ async function runMigrationSafetyTests() {
         channel: 'email',
         recipient_address: 'legitimate_patient@clinic.org',
         status: 'pending',
-        provider_response: {
-          outbox_state: 'processing',
-          worker_id: 'worker-6-3',
-          claim_token: 'claim-token-6-3',
-          isSynthetic: false,
-          attempts: 0,
-          max_attempts: 3,
-        },
+        provider_response: mockClient._store.notification_delivery_logs[0].provider_response,
         notification: {
           id: 'notif-normal-1',
           recipient_id: 'user-normal-1',
@@ -1512,7 +1390,7 @@ async function runMigrationSafetyTests() {
       const updatedNotif = mockClient._store.notifications.find(n => n.id === 'notif-normal-1');
 
       if (
-        callTracker.providerCalled === true &&
+        mockExternalProvider.sentPayloads.length === 1 &&
         res.success === true &&
         res.isTestMode === false &&
         updatedLog?.status === 'delivered' &&
@@ -1520,46 +1398,40 @@ async function runMigrationSafetyTests() {
       ) {
         assertPass('Isolation Guard 6.3: Normal notification delivered through provider with status "delivered" even when TEST_EXECUTION_AUTHORIZED=true');
       } else {
-        assertFail('Isolation Guard 6.3: Normal notification delivery failed', JSON.stringify({ providerCalled: callTracker.providerCalled, res, updatedLog, updatedNotif }));
+        assertFail('Isolation Guard 6.3: Normal notification delivery failed', JSON.stringify({ sends: mockExternalProvider.sentPayloads.length, res, updatedLog, updatedNotif }));
       }
     } finally {
-      process.env.TEST_EXECUTION_AUTHORIZED = prevAuth;
+      restoreEnv('TEST_EXECUTION_AUTHORIZED', prevAuth);
     }
   }
 
-  // Test 6.4: Explicitly synthetic notification never invokes external provider
+  // Test 6.4: Explicitly synthetic notification created via trusted capability never invokes external provider
   {
     const { NotificationOutbox } = await import('../notifications/notificationOutbox');
+    const trustedFlags = buildTrustedSyntheticOutboxFlags('k-synthetic-6-4', 'notif-synthetic-1', suite6Cap);
 
     const mockClient = createMockSupabaseClient({
       logs: [
         {
           id: 'log-synthetic-1',
+          notification_id: 'notif-synthetic-1',
           status: 'pending',
           provider_response: {
             outbox_state: 'processing',
+            idempotency_key: 'k-synthetic-6-4',
             worker_id: 'worker-6-4',
             claim_token: 'claim-token-6-4',
-            isSynthetic: true,
             attempts: 0,
             max_attempts: 3,
+            ...trustedFlags,
           },
         },
       ],
       notifications: [{ id: 'notif-synthetic-1', status: 'queued' }],
     });
 
-    const testOutbox = new NotificationOutbox('worker-6-4', mockClient);
-
-    const callTracker = { providerCalled: false };
-    const mockExternalProvider: any = {
-      channelName: 'email',
-      isConfigured: () => true,
-      send: async () => {
-        callTracker.providerCalled = true;
-        return { channel: 'email', success: true, isTestMode: false };
-      },
-    };
+    const testOutbox = new NotificationOutbox('worker-6-4', mockClient, { forbidLiveExternalProviders: true });
+    const mockExternalProvider = createSafeMockExternalProvider('email');
 
     const syntheticJob = {
       id: 'log-synthetic-1',
@@ -1567,14 +1439,7 @@ async function runMigrationSafetyTests() {
       channel: 'email',
       recipient_address: 'live_looking_email@hospital.org',
       status: 'pending',
-      provider_response: {
-        outbox_state: 'processing',
-        worker_id: 'worker-6-4',
-        claim_token: 'claim-token-6-4',
-        isSynthetic: true,
-        attempts: 0,
-        max_attempts: 3,
-      },
+      provider_response: mockClient._store.notification_delivery_logs[0].provider_response,
       notification: {
         id: 'notif-synthetic-1',
         title: 'Ordinary Looking Reminder',
@@ -1589,65 +1454,55 @@ async function runMigrationSafetyTests() {
     const updatedNotif = mockClient._store.notifications.find(n => n.id === 'notif-synthetic-1');
 
     if (
-      callTracker.providerCalled === false &&
+      mockExternalProvider.sentPayloads.length === 0 &&
       res.success === true &&
       res.isTestMode === true &&
       updatedLog?.status === 'simulated_test_mode' &&
       updatedNotif?.status === 'sent'
     ) {
-      assertPass('Isolation Guard 6.4: Explicitly synthetic notification never invokes external provider, log status is "simulated_test_mode", parent status is "sent"');
+      assertPass('Isolation Guard 6.4: Trusted synthetic notification never invokes external provider, log status is "simulated_test_mode", parent status is "sent"');
     } else {
-      assertFail('Isolation Guard 6.4: Synthetic notification isolation failed', JSON.stringify({ providerCalled: callTracker.providerCalled, res, updatedLog, updatedNotif }));
+      assertFail('Isolation Guard 6.4: Synthetic notification isolation failed', JSON.stringify({ sends: mockExternalProvider.sentPayloads.length, res, updatedLog, updatedNotif }));
     }
   }
 
-  // Test 6.5: Synthetic status remains isolated after retry (handleJobFailure) and crash recovery (recoverCrashedJobs)
+  // Test 6.5: Trusted synthetic status remains isolated after retry (handleJobFailure) and crash recovery (recoverCrashedJobs)
   {
     const { NotificationOutbox } = await import('../notifications/notificationOutbox');
+    const retryFlags = buildTrustedSyntheticOutboxFlags('k-retry-6-5', 'notif-retry-1', suite6Cap);
 
     // 1. Retry isolation verification
     const mockClientRetry = createMockSupabaseClient({
       logs: [
         {
           id: 'log-retry-1',
+          notification_id: 'notif-retry-1',
           status: 'pending',
           provider_response: {
             outbox_state: 'processing',
+            idempotency_key: 'k-retry-6-5',
             worker_id: 'worker-retry',
             claim_token: 'token-retry',
-            isSynthetic: true,
             attempts: 0,
             max_attempts: 3,
+            ...retryFlags,
           },
         },
       ],
       notifications: [{ id: 'notif-retry-1', status: 'queued' }],
     });
 
-    const retryOutbox = new NotificationOutbox('worker-retry', mockClientRetry);
-    const failingProvider: any = {
-      channelName: 'email',
-      isConfigured: () => false, // triggers handleJobFailure
-      send: async () => ({ channel: 'email', success: false, isTestMode: false, error: 'Provider down' }),
-    };
+    const retryOutbox = new NotificationOutbox('worker-retry', mockClientRetry, { forbidLiveExternalProviders: true });
 
     const failingJob = {
       id: 'log-retry-1',
       notification_id: 'notif-retry-1',
       channel: 'email',
       status: 'pending',
-      provider_response: {
-        outbox_state: 'processing',
-        worker_id: 'worker-retry',
-        claim_token: 'token-retry',
-        isSynthetic: true,
-        attempts: 0,
-        max_attempts: 3,
-      },
+      provider_response: mockClientRetry._store.notification_delivery_logs[0].provider_response,
       notification: { id: 'notif-retry-1' },
     };
 
-    // Test handleJobFailure on synthetic job directly
     await (retryOutbox as any).handleJobFailure(
       failingJob,
       failingJob.provider_response,
@@ -1660,25 +1515,28 @@ async function runMigrationSafetyTests() {
 
     // 2. Crash recovery isolation verification
     const pastIso = new Date(Date.now() - 300000).toISOString();
+    const stalledFlags = buildTrustedSyntheticOutboxFlags('k-stalled-6-5', 'notif-stalled-1', suite6Cap);
     const mockClientRecovery = createMockSupabaseClient({
       logs: [
         {
           id: 'log-stalled-1',
+          notification_id: 'notif-stalled-1',
           status: 'pending',
           provider_response: {
             outbox_state: 'processing',
+            idempotency_key: 'k-stalled-6-5',
             worker_id: 'dead_worker',
             claim_token: 'old_claim_token',
             processing_started_at: pastIso,
-            isSynthetic: true,
             attempts: 1,
             max_attempts: 3,
+            ...stalledFlags,
           },
         },
       ],
     });
 
-    const recoveryOutbox = new NotificationOutbox('recovery_worker_6_5', mockClientRecovery);
+    const recoveryOutbox = new NotificationOutbox('recovery_worker_6_5', mockClientRecovery, { forbidLiveExternalProviders: true });
     const recoveredCount = await recoveryOutbox.recoverCrashedJobs(120000);
     const recoveredLog = mockClientRecovery._store.notification_delivery_logs.find(l => l.id === 'log-stalled-1');
     const recoveredMeta = recoveredLog?.provider_response;
@@ -1687,7 +1545,7 @@ async function runMigrationSafetyTests() {
     const recoveryIsolated = recoveredCount === 1 && recoveredMeta?.outbox_state === 'retry_scheduled' && recoveredMeta?.isSynthetic === true;
 
     if (retryIsolated && recoveryIsolated) {
-      assertPass('Isolation Guard 6.5: Synthetic status remains strictly isolated after retry and crash recovery');
+      assertPass('Isolation Guard 6.5: Trusted synthetic status remains strictly isolated after retry and crash recovery');
     } else {
       assertFail('Isolation Guard 6.5: Synthetic status leaked or lost after retry/recovery', JSON.stringify({ retryMeta, recoveredCount, recoveredMeta }));
     }
@@ -1701,9 +1559,11 @@ async function runMigrationSafetyTests() {
       logs: [
         {
           id: 'log-read-1',
+          notification_id: 'notif-read-1',
           status: 'pending',
           provider_response: {
             outbox_state: 'processing',
+            idempotency_key: 'k-read-6-6',
             worker_id: 'worker-6-6',
             claim_token: 'claim-token-6-6',
             isSynthetic: false,
@@ -1715,17 +1575,8 @@ async function runMigrationSafetyTests() {
       notifications: [{ id: 'notif-read-1', status: 'read' }],
     });
 
-    const testOutbox = new NotificationOutbox('worker-6-6', mockClient);
-
-    const callTracker = { providerCalled: false };
-    const mockExternalProvider: any = {
-      channelName: 'email',
-      isConfigured: () => true,
-      send: async () => {
-        callTracker.providerCalled = true;
-        return { channel: 'email', success: true, isTestMode: false, providerResponse: { id: 'ext-read-1' } };
-      },
-    };
+    const testOutbox = new NotificationOutbox('worker-6-6', mockClient, { forbidLiveExternalProviders: true });
+    const mockExternalProvider = createSafeMockExternalProvider('email');
 
     const readJob = {
       id: 'log-read-1',
@@ -1733,27 +1584,20 @@ async function runMigrationSafetyTests() {
       channel: 'email',
       recipient_address: 'read_user@hospital.org',
       status: 'pending',
-      provider_response: {
-        outbox_state: 'processing',
-        worker_id: 'worker-6-6',
-        claim_token: 'claim-token-6-6',
-        isSynthetic: false,
-        attempts: 0,
-        max_attempts: 3,
-      },
+      provider_response: mockClient._store.notification_delivery_logs[0].provider_response,
       notification: {
         id: 'notif-read-1',
         title: 'Important Clinic Alert',
-        status: 'read', // user read it in-app!
+        status: 'read',
       },
     };
 
     const res = await testOutbox.executeJob(readJob, mockExternalProvider);
 
-    if (callTracker.providerCalled === true && res.success === true && res.isTestMode === false) {
+    if (mockExternalProvider.sentPayloads.length === 1 && res.success === true && res.isTestMode === false) {
       assertPass('Isolation Guard 6.6: Legitimate notification with notif.status === "read" is NOT suppressed and invokes provider');
     } else {
-      assertFail('Isolation Guard 6.6: Read status erroneously suppressed delivery', JSON.stringify({ providerCalled: callTracker.providerCalled, res }));
+      assertFail('Isolation Guard 6.6: Read status erroneously suppressed delivery', JSON.stringify({ sends: mockExternalProvider.sentPayloads.length, res }));
     }
   }
 
@@ -1761,35 +1605,39 @@ async function runMigrationSafetyTests() {
   {
     const { NotificationOutbox } = await import('../notifications/notificationOutbox');
 
-    const nowIso = new Date().toISOString();
     const pastIso = new Date(Date.now() - 60000).toISOString();
+    const synthBatchFlags = buildTrustedSyntheticOutboxFlags('k-batch-2', 'n-batch-2', suite6Cap);
 
     const mockClient = createMockSupabaseClient({
       logs: [
         {
           id: 'batch-log-1',
+          notification_id: 'n-batch-1',
           status: 'pending',
-          provider_response: { outbox_state: 'queued', attempts: 0 },
+          provider_response: { outbox_state: 'queued', idempotency_key: 'k-batch-1', attempts: 0 },
         },
         {
           id: 'batch-log-2',
+          notification_id: 'n-batch-2',
           status: 'pending',
-          provider_response: { outbox_state: 'retry_scheduled', next_retry_at: pastIso, attempts: 1, isSynthetic: true },
+          provider_response: { outbox_state: 'retry_scheduled', idempotency_key: 'k-batch-2', next_retry_at: pastIso, attempts: 1, ...synthBatchFlags },
         },
         {
           id: 'batch-log-3',
+          notification_id: 'n-batch-3',
           status: 'pending',
           provider_response: { outbox_state: 'processing', attempts: 1 },
         },
         {
           id: 'batch-log-4',
+          notification_id: 'n-batch-4',
           status: 'delivered',
           provider_response: { outbox_state: 'delivered', attempts: 1 },
         },
       ],
     });
 
-    const batchWorker = new NotificationOutbox('test_batch_worker_6_7', mockClient);
+    const batchWorker = new NotificationOutbox('test_batch_worker_6_7', mockClient, { forbidLiveExternalProviders: true });
     const claimed = await batchWorker.claimBatch();
 
     const allClaimedProcessing = claimed.every(c => c.provider_response?.outbox_state === 'processing');
@@ -1804,13 +1652,13 @@ async function runMigrationSafetyTests() {
       allHaveWorker &&
       preservedSynthetic
     ) {
-      assertPass('Isolation Guard 6.7: Actual claimBatch() atomically claims queued & scheduled jobs with fencing tokens and preserves metadata');
+      assertPass('Isolation Guard 6.7: Actual claimBatch() atomically claims queued & scheduled jobs with fencing tokens and preserves trusted metadata');
     } else {
       assertFail('Isolation Guard 6.7: claimBatch() failed to claim jobs with correct fencing tokens', JSON.stringify(claimed));
     }
   }
 
-  // Test 6.8: Test real metadata propagation from notifyUser() through enqueue and worker execution
+  // Test 6.8: Real trust boundary propagation - spoofed notifyUser is ignored while notifySyntheticTest isolates cleanly
   {
     const prevAuth = process.env.TEST_EXECUTION_AUTHORIZED;
     try {
@@ -1827,49 +1675,61 @@ async function runMigrationSafetyTests() {
         ],
       });
 
-      let enqueuedParams: any = null;
-      const customOutbox = new NotificationOutbox('worker-meta', mockClient);
-      const originalEnqueue = customOutbox.enqueue.bind(customOutbox);
-      customOutbox.enqueue = async (params: any) => {
-        enqueuedParams = params;
-        return originalEnqueue(params);
-      };
+      const mockEmail = createSafeMockExternalProvider('email');
+      const safeProviders = new Map<string, NotificationProvider>([
+        ['in_app', new InAppProvider(mockClient)],
+        ['email', mockEmail],
+      ]);
 
-      const manager = new NotificationManager(mockClient, customOutbox);
-
-      // Call notifyUser with explicit isSynthetic: true
-      await manager.notifyUser({
-        recipientId: 'usr-meta-1',
-        patientId: 'usr-meta-1',
-        type: 'initial_reminder',
-        title: 'Take your dose',
-        message: 'Dose message',
-        channelsOverride: ['email'],
-        isSynthetic: true,
+      const customOutbox = new NotificationOutbox('worker-meta', mockClient, { forbidLiveExternalProviders: true });
+      const manager = new NotificationManager(mockClient, customOutbox, safeProviders, {
+        requireMockOrSandboxExternalProviders: true,
       });
 
-      const syntheticEnqueuedCorrectly = enqueuedParams?.isSynthetic === true;
+      // 1. Internal trusted test mechanism does NOT invoke external provider
+      const synthRes = await manager.notifySyntheticTest(
+        {
+          recipientId: 'usr-meta-1',
+          patientId: 'usr-meta-1',
+          doseId: 'dose-synth-6-8',
+          type: 'initial_reminder',
+          title: 'Take your dose',
+          message: 'Dose message',
+          channelsOverride: ['email'],
+        },
+        suite6Cap
+      );
+      const synthNotif = mockClient._store.notifications.find(n => n.id === synthRes.notificationId);
 
-      // Call notifyUser without isSynthetic even though TEST_EXECUTION_AUTHORIZED=true is in process.env
-      await manager.notifyUser({
+      // 2. Spoofed public call (even with TEST_EXECUTION_AUTHORIZED=true and coerced isSynthetic) MUST deliver normally
+      mockEmail.reset();
+      const spoofedRes = await (manager.notifyUser as any)({
         recipientId: 'usr-meta-1',
         patientId: 'usr-meta-1',
+        doseId: 'dose-real-6-8',
         type: 'initial_reminder',
         title: 'Real reminder',
         message: 'Real dose message',
         channelsOverride: ['email'],
-        isSynthetic: false,
+        isSynthetic: true,
+        isTestMode: true,
+        metadata: { isSynthetic: true },
       });
+      const spoofedNotif = mockClient._store.notifications.find(n => n.id === spoofedRes.notificationId);
 
-      const normalEnqueuedCorrectly = enqueuedParams?.isSynthetic === false;
-
-      if (syntheticEnqueuedCorrectly && normalEnqueuedCorrectly) {
-        assertPass('Isolation Guard 6.8: Real metadata propagates from notifyUser() through enqueue; TEST_EXECUTION_AUTHORIZED does not override explicit metadata');
+      if (
+        synthRes.results[0]?.isTestMode === true &&
+        synthNotif?.status === 'sent' &&
+        mockEmail.sentPayloads.length === 1 &&
+        spoofedRes.results[0]?.isTestMode === false &&
+        spoofedNotif?.status === 'delivered'
+      ) {
+        assertPass('Isolation Guard 6.8: notifySyntheticTest() isolates via internal capability; notifyUser() rejects spoofed synthetic flags');
       } else {
-        assertFail('Isolation Guard 6.8: Metadata propagation failed', JSON.stringify({ syntheticEnqueuedCorrectly, normalEnqueuedCorrectly, enqueuedParams }));
+        assertFail('Isolation Guard 6.8: Trust boundary propagation failed', JSON.stringify({ synthRes, synthNotif, spoofedRes, spoofedNotif, sends: mockEmail.sentPayloads.length }));
       }
     } finally {
-      process.env.TEST_EXECUTION_AUTHORIZED = prevAuth;
+      restoreEnv('TEST_EXECUTION_AUTHORIZED', prevAuth);
     }
   }
 
@@ -1916,6 +1776,16 @@ async function runMigrationSafetyTests() {
       restoreEnv('NODE_ENV', prevEnv);
       restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
       restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+    }
+  }
+
+  // Test 6.10: Tripwire verification - confirm zero real external providers were invoked during Suite 6
+  {
+    const violations = deactivateRealProviderTripwire();
+    if (violations.length === 0) {
+      assertPass('Tripwire Guard 6.10: Zero real external notification providers invoked during Suite 6');
+    } else {
+      assertFail('Tripwire Guard 6.10: Live external provider invoked unexpectedly', JSON.stringify(violations));
     }
   }
 

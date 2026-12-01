@@ -1,32 +1,35 @@
 import { NotificationProvider, NotificationPayload, DeliveryResult } from './provider.interface';
 import { env } from '../config/env';
+import { recordLiveExternalProviderAttempt } from './syntheticTestBoundary';
 
 export class SMSProvider implements NotificationProvider {
   channelName = 'sms' as const;
+  readonly isMockOrSandbox = false;
 
   isConfigured(): boolean {
     return Boolean(env.SMS_API_KEY);
   }
 
   async send(payload: NotificationPayload): Promise<DeliveryResult> {
+    recordLiveExternalProviderAttempt(this.channelName, payload.recipientAddress);
+
     const recipient = payload.recipientAddress;
     if (!recipient) {
       return {
         channel: 'sms',
         success: false,
-        isTestMode: !this.isConfigured(),
+        isTestMode: false,
         error: 'No recipient phone number provided for SMS',
       };
     }
 
     if (!this.isConfigured()) {
-      console.log(`[SMSProvider - TEST MODE] To: ${recipient} | Sender: ${env.SMS_SENDER_ID} | SMS: ${payload.title}: ${payload.message}`);
       return {
         channel: 'sms',
-        success: true,
-        isTestMode: true,
+        success: false,
+        isTestMode: false,
         recipientAddress: recipient,
-        providerResponse: { mode: 'test_simulation', preview: payload.message },
+        error: 'SMS provider is not configured (missing SMS_API_KEY)',
       };
     }
 

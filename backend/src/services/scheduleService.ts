@@ -3,13 +3,19 @@ import { MedicationSchedule, ScheduledDose } from '../types';
 import { getTodayInTimezone, localToUtc } from '../utils/timezone';
 
 export class ScheduleService {
+  private client: any;
+
+  constructor(customClient?: any) {
+    this.client = customClient || supabaseAdmin;
+  }
+
   /**
    * Generates scheduled doses for a given patient and date (default: today in patient's timezone).
    * Safe and idempotent via DB unique constraint (schedule_id, scheduled_date).
    */
   async generateDailyDoses(patientId: string, targetDateStr?: string): Promise<{ created: number; existing: number }> {
     // Fetch patient's configured timezone
-    const { data: profile } = await supabaseAdmin
+    const { data: profile } = await this.client
       .from('profiles')
       .select('timezone')
       .eq('id', patientId)
@@ -25,7 +31,7 @@ export class ScheduleService {
     const dayOfWeek = jsDay === 0 ? 7 : jsDay;
 
     // 1. Fetch all active schedules for active medicines for this patient
-    const { data: schedules, error: schedError } = await supabaseAdmin
+    const { data: schedules, error: schedError } = await this.client
       .from('medication_schedules')
       .select(`
         id,
@@ -79,7 +85,7 @@ export class ScheduleService {
       const gracePeriodExpiresAt = new Date(scheduledTimestamp.getTime() + gracePeriodMinutes * 60 * 1000);
 
       // Insert scheduled_dose with ignoreDuplicates (idempotent)
-      const { data, error } = await supabaseAdmin
+      const { data, error } = await this.client
         .from('scheduled_doses')
         .insert({
           schedule_id: schedule.id,
@@ -115,7 +121,7 @@ export class ScheduleService {
    */
   async generateDailyDosesForAllPatients(): Promise<void> {
     const today = new Date().toISOString().split('T')[0];
-    const { data: patients, error } = await supabaseAdmin
+    const { data: patients, error } = await this.client
       .from('profiles')
       .select('id')
       .eq('role', 'patient')

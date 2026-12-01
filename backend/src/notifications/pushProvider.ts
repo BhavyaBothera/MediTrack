@@ -1,9 +1,11 @@
 import webpush from 'web-push';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from './provider.interface';
 import { env } from '../config/env';
+import { recordLiveExternalProviderAttempt } from './syntheticTestBoundary';
 
 export class PushProvider implements NotificationProvider {
   channelName = 'push' as const;
+  readonly isMockOrSandbox = false;
 
   constructor() {
     if (this.isConfigured()) {
@@ -20,24 +22,25 @@ export class PushProvider implements NotificationProvider {
   }
 
   async send(payload: NotificationPayload): Promise<DeliveryResult> {
+    recordLiveExternalProviderAttempt(this.channelName, payload.recipientId);
+
     const subscription = payload.metadata?.pushSubscription;
 
     if (!subscription) {
       return {
         channel: 'push',
         success: false,
-        isTestMode: !this.isConfigured(),
+        isTestMode: false,
         error: 'No push subscription found for user',
       };
     }
 
     if (!this.isConfigured()) {
-      console.log(`[PushProvider - TEST MODE] Push to: ${payload.recipientId} | ${payload.title}: ${payload.message}`);
       return {
         channel: 'push',
-        success: true,
-        isTestMode: true,
-        providerResponse: { mode: 'test_simulation' },
+        success: false,
+        isTestMode: false,
+        error: 'Push provider is not configured (missing VAPID keys)',
       };
     }
 

@@ -1,12 +1,37 @@
 import cron from 'node-cron';
 import { supabaseAdmin } from '../config/supabase';
-import { scheduleService } from '../services/scheduleService';
-import { notificationManager } from '../notifications/notificationManager';
-import { notificationOutbox } from '../notifications/notificationOutbox';
+import { scheduleService, ScheduleService } from '../services/scheduleService';
+import { notificationManager, NotificationManager, PublicNotifyUserParams } from '../notifications/notificationManager';
+import { notificationOutbox, NotificationOutbox } from '../notifications/notificationOutbox';
 import { formatTimeInTimezone } from '../utils/timezone';
+import {
+  TrustedSyntheticTestCapability,
+  isValidTrustedSyntheticCapability,
+} from '../notifications/syntheticTestBoundary';
+
+export interface MedicationCheckTestScope {
+  patientIds?: string[];
+  syntheticCapability?: TrustedSyntheticTestCapability;
+}
 
 export class MedicationScheduler {
   private isRunning = false;
+  private client: any;
+  private schedService: ScheduleService;
+  private notifier: NotificationManager;
+  private outbox: NotificationOutbox;
+
+  constructor(deps?: {
+    client?: any;
+    scheduleService?: ScheduleService;
+    notificationManager?: NotificationManager;
+    notificationOutbox?: NotificationOutbox;
+  }) {
+    this.client = deps?.client || supabaseAdmin;
+    this.schedService = deps?.scheduleService || scheduleService;
+    this.notifier = deps?.notificationManager || notificationManager;
+    this.outbox = deps?.notificationOutbox || notificationOutbox;
+  }
 
   public start(): void {
     console.log('[MedicationScheduler] Initializing background medication cron jobs...');
@@ -15,7 +40,7 @@ export class MedicationScheduler {
     cron.schedule('5 0 * * *', async () => {
       console.log('[Scheduler] Running daily dose generation job...');
       try {
-        await scheduleService.generateDailyDosesForAllPatients();
+        await this.schedService.generateDailyDosesForAllPatients();
       } catch (err: any) {
         console.error('[Scheduler] Error generating daily doses:', err.message);
       }
@@ -28,10 +53,10 @@ export class MedicationScheduler {
 
       try {
         // Step A: Recover stalled outbox jobs from any crashed worker processes
-        await notificationOutbox.recoverCrashedJobs();
+        await this.outbox.recoverCrashedJobs();
 
         // Step B: Process pending / retrying / released outbox deliveries
-        await notificationOutbox.processPending(notificationManager.getAllProviders());
+        await this.outbox.processPending(this.notifier.getAllProviders());
 
         // Step C: Execute medication schedule checks
         await this.processMedicationChecks();
@@ -44,11 +69,25 @@ export class MedicationScheduler {
 
     // Also run immediate check on startup
     setTimeout(() => {
-      scheduleService.generateDailyDosesForAllPatients().catch(e => console.error('[Init Sched]', e.message));
+      this.schedService.generateDailyDosesForAllPatients().catch(e => console.error('[Init Sched]', e.message));
       this.processMedicationChecks().catch(e => console.error('[Init Check]', e.message));
     }, 3000);
 
     console.log('✓ [MedicationScheduler] Active and running independently of browser.');
+  }
+
+  private async dispatchAlert(
+    payload: PublicNotifyUserParams,
+    syntheticCapability?: TrustedSyntheticTestCapability
+  ): Promise<void> {
+    if (syntheticCapability) {
+      if (!isValidTrustedSyntheticCapability(syntheticCapability)) {
+        throw new Error('[SECURITY REJECTION] Invalid synthetic capability provided to MedicationScheduler.');
+      }
+      await this.notifier.notifySyntheticTest(payload, syntheticCapability);
+    } else {
+      await this.notifier.notifyUser(payload);
+    }
   }
 
   /**
@@ -57,14 +96,20 @@ export class MedicationScheduler {
    * 2. Send Follow-up Reminders
    * 3. Detect Expired Grace Periods -> Transition to Overdue -> Alert Caretakers!
    */
-  public async processMedicationChecks(): Promise<void> {
+  public async processMedicationChecks(testScope?: MedicationCheckTestScope): Promise<void> {
     const now = new Date();
     const nowIso = now.toISOString();
+    const scopedPatientIds = testScope?.patientIds;
+    const syntheticCapability = testScope?.syntheticCapability;
+
+    if (syntheticCapability && !isValidTrustedSyntheticCapability(syntheticCapability)) {
+      throw new Error('[SECURITY REJECTION] Invalid synthetic capability supplied to processMedicationChecks.');
+    }
 
     // -------------------------------------------------------------
     // Step 1: Initial Reminders (scheduled_timestamp <= now, initial_reminder_sent = false)
     // -------------------------------------------------------------
-    const { data: initialDue, error: initErr } = await supabaseAdmin
+    let initialQuery = this.client
       .from('scheduled_doses')
       .select(`
         id,
@@ -77,8 +122,13 @@ export class MedicationScheduler {
       `)
       .eq('status', 'pending')
       .eq('initial_reminder_sent', false)
-      .lte('scheduled_timestamp', nowIso)
-      .limit(50);
+      .lte('scheduled_timestamp', nowIso);
+
+    if (scopedPatientIds && scopedPatientIds.length > 0) {
+      initialQuery = initialQuery.in('patient_id', scopedPatientIds);
+    }
+
+    const { data: initialDue, error: initErr } = await initialQuery.limit(50);
 
     if (!initErr && initialDue && initialDue.length > 0) {
       for (const dose of initialDue) {
@@ -89,7 +139,7 @@ export class MedicationScheduler {
 
         // Atomic database claim: only proceed if initial_reminder_sent is STILL false.
         // In a multi-instance deployment, this atomic conditional update acts as a distributed row-level lock.
-        const { data: claimed, error: claimErr } = await supabaseAdmin
+        const { data: claimed, error: claimErr } = await this.client
           .from('scheduled_doses')
           .update({ initial_reminder_sent: true })
           .eq('id', dose.id)
@@ -102,20 +152,23 @@ export class MedicationScheduler {
         }
 
         try {
-          await notificationManager.notifyUser({
-            recipientId: dose.patient_id,
-            patientId: dose.patient_id,
-            doseId: dose.id,
-            medicineId: dose.medicine_id,
-            type: 'initial_reminder',
-            title: `Time to take ${medName}`,
-            message: `It is time for your scheduled medicine: ${medName} ${dosage} ${food}. Please take it and mark as taken in MediTrack.`,
-            severity: 'info',
-          });
+          await this.dispatchAlert(
+            {
+              recipientId: dose.patient_id,
+              patientId: dose.patient_id,
+              doseId: dose.id,
+              medicineId: dose.medicine_id,
+              type: 'initial_reminder',
+              title: `Time to take ${medName}`,
+              message: `It is time for your scheduled medicine: ${medName} ${dosage} ${food}. Please take it and mark as taken in MediTrack.`,
+              severity: 'info',
+            },
+            syntheticCapability
+          );
         } catch (notifErr: any) {
           console.error(`[Scheduler] Failed to queue initial reminder for dose ${dose.id}:`, notifErr.message);
           // Rollback atomic claim so scheduler retries on subsequent cycle
-          await supabaseAdmin
+          await this.client
             .from('scheduled_doses')
             .update({ initial_reminder_sent: false })
             .eq('id', dose.id);
@@ -128,7 +181,7 @@ export class MedicationScheduler {
     // -------------------------------------------------------------
     const fifteenMinsAgo = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
 
-    const { data: followUpsDue } = await supabaseAdmin
+    let followUpQuery = this.client
       .from('scheduled_doses')
       .select(`
         id,
@@ -140,15 +193,20 @@ export class MedicationScheduler {
       .eq('status', 'pending')
       .eq('initial_reminder_sent', true)
       .eq('follow_up_reminder_sent', false)
-      .lte('scheduled_timestamp', fifteenMinsAgo)
-      .limit(50);
+      .lte('scheduled_timestamp', fifteenMinsAgo);
+
+    if (scopedPatientIds && scopedPatientIds.length > 0) {
+      followUpQuery = followUpQuery.in('patient_id', scopedPatientIds);
+    }
+
+    const { data: followUpsDue } = await followUpQuery.limit(50);
 
     if (followUpsDue && followUpsDue.length > 0) {
       for (const dose of followUpsDue) {
         const medName = (dose as any).medicines?.name || 'Medicine';
 
         // Atomic database claim: only proceed if follow_up_reminder_sent is STILL false.
-        const { data: claimed, error: claimErr } = await supabaseAdmin
+        const { data: claimed, error: claimErr } = await this.client
           .from('scheduled_doses')
           .update({ follow_up_reminder_sent: true })
           .eq('id', dose.id)
@@ -161,20 +219,23 @@ export class MedicationScheduler {
         }
 
         try {
-          await notificationManager.notifyUser({
-            recipientId: dose.patient_id,
-            patientId: dose.patient_id,
-            doseId: dose.id,
-            medicineId: dose.medicine_id,
-            type: 'follow_up_reminder',
-            title: `Follow-up: Did you take ${medName}?`,
-            message: `Friendly reminder: Your scheduled ${medName} was due at ${dose.scheduled_time}. If you haven't taken it yet, please take it now and mark it in MediTrack.`,
-            severity: 'warning',
-          });
+          await this.dispatchAlert(
+            {
+              recipientId: dose.patient_id,
+              patientId: dose.patient_id,
+              doseId: dose.id,
+              medicineId: dose.medicine_id,
+              type: 'follow_up_reminder',
+              title: `Follow-up: Did you take ${medName}?`,
+              message: `Friendly reminder: Your scheduled ${medName} was due at ${dose.scheduled_time}. If you haven't taken it yet, please take it now and mark it in MediTrack.`,
+              severity: 'warning',
+            },
+            syntheticCapability
+          );
         } catch (notifErr: any) {
           console.error(`[Scheduler] Failed to queue follow-up reminder for dose ${dose.id}:`, notifErr.message);
           // Rollback atomic claim so scheduler retries on subsequent cycle
-          await supabaseAdmin
+          await this.client
             .from('scheduled_doses')
             .update({ follow_up_reminder_sent: false })
             .eq('id', dose.id);
@@ -185,7 +246,7 @@ export class MedicationScheduler {
     // -------------------------------------------------------------
     // Step 3: Grace Period Expired -> Transition to Overdue -> Alert Caretaker!
     // -------------------------------------------------------------
-    const { data: overdueDoses } = await supabaseAdmin
+    let overdueQuery = this.client
       .from('scheduled_doses')
       .select(`
         id,
@@ -203,8 +264,13 @@ export class MedicationScheduler {
         )
       `)
       .eq('status', 'pending')
-      .lte('grace_period_expires_at', nowIso)
-      .limit(50);
+      .lte('grace_period_expires_at', nowIso);
+
+    if (scopedPatientIds && scopedPatientIds.length > 0) {
+      overdueQuery = overdueQuery.in('patient_id', scopedPatientIds);
+    }
+
+    const { data: overdueDoses } = await overdueQuery.limit(50);
 
     if (overdueDoses && overdueDoses.length > 0) {
       for (const dose of overdueDoses) {
@@ -215,7 +281,7 @@ export class MedicationScheduler {
 
         // 1. Mark dose as overdue in database atomically:
         // Only proceed if status is STILL 'pending' and caretaker_alert_sent is false
-        const { data: claimed, error: claimErr } = await supabaseAdmin
+        const { data: claimed, error: claimErr } = await this.client
           .from('scheduled_doses')
           .update({
             status: 'overdue',
@@ -231,19 +297,22 @@ export class MedicationScheduler {
         }
 
         // 2. Alert the patient that dose is overdue
-        await notificationManager.notifyUser({
-          recipientId: dose.patient_id,
-          patientId: dose.patient_id,
-          doseId: dose.id,
-          medicineId: dose.medicine_id,
-          type: 'caretaker_overdue_alert',
-          title: `OVERDUE MEDICATION: ${medName}`,
-          message: `Grace period expired for ${medName} scheduled at ${dose.scheduled_time}. Your caretakers have been notified.`,
-          severity: 'critical',
-        });
+        await this.dispatchAlert(
+          {
+            recipientId: dose.patient_id,
+            patientId: dose.patient_id,
+            doseId: dose.id,
+            medicineId: dose.medicine_id,
+            type: 'caretaker_overdue_alert',
+            title: `OVERDUE MEDICATION: ${medName}`,
+            message: `Grace period expired for ${medName} scheduled at ${dose.scheduled_time}. Your caretakers have been notified.`,
+            severity: 'critical',
+          },
+          syntheticCapability
+        );
 
         // 3. Find authorized caretakers for this patient with can_receive_overdue_alerts
-        const { data: caretakers } = await supabaseAdmin
+        const { data: caretakers } = await this.client
           .from('patient_caretaker_relationships')
           .select(`
             caretaker_id,
@@ -277,17 +346,20 @@ Current Status: Unconfirmed
 
 Please contact the patient to verify.`;
 
-              await notificationManager.notifyUser({
-                recipientId: c.caretaker_id,
-                patientId: dose.patient_id,
-                doseId: dose.id,
-                medicineId: dose.medicine_id,
-                type: 'caretaker_overdue_alert',
-                title: `URGENT: ${patientName} has unconfirmed medicine (${medName})`,
-                message: alertMessage,
-                severity: 'critical',
-                channelsOverride: perms.notification_channels,
-              });
+              await this.dispatchAlert(
+                {
+                  recipientId: c.caretaker_id,
+                  patientId: dose.patient_id,
+                  doseId: dose.id,
+                  medicineId: dose.medicine_id,
+                  type: 'caretaker_overdue_alert',
+                  title: `URGENT: ${patientName} has unconfirmed medicine (${medName})`,
+                  message: alertMessage,
+                  severity: 'critical',
+                  channelsOverride: perms.notification_channels,
+                },
+                syntheticCapability
+              );
             }
           }
         }

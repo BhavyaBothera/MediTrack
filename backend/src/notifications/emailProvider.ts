@@ -1,48 +1,68 @@
 import nodemailer from 'nodemailer';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from './provider.interface';
 import { env } from '../config/env';
+import { recordLiveExternalProviderAttempt } from './syntheticTestBoundary';
+
+export interface EmailProviderOptions {
+  testTransport?: nodemailer.Transporter;
+  isSandbox?: boolean;
+}
 
 export class EmailProvider implements NotificationProvider {
   channelName = 'email' as const;
+  readonly isMockOrSandbox: boolean;
   private transporter: nodemailer.Transporter | null = null;
 
-  constructor() {
-    if (this.isConfigured()) {
-      this.transporter = nodemailer.createTransport({
-        host: env.SMTP_HOST,
-        port: env.SMTP_PORT,
-        secure: env.SMTP_PORT === 465,
-        auth: {
-          user: env.SMTP_USER,
-          pass: env.SMTP_PASS,
-        },
-      });
+  constructor(options?: EmailProviderOptions) {
+    if (options?.testTransport && options?.isSandbox) {
+      this.transporter = options.testTransport;
+      this.isMockOrSandbox = true;
+    } else {
+      this.isMockOrSandbox = false;
+      if (this.hasSmtpCredentials()) {
+        this.transporter = nodemailer.createTransport({
+          host: env.SMTP_HOST,
+          port: env.SMTP_PORT,
+          secure: env.SMTP_PORT === 465,
+          auth: {
+            user: env.SMTP_USER,
+            pass: env.SMTP_PASS,
+          },
+        });
+      }
     }
   }
 
-  isConfigured(): boolean {
+  private hasSmtpCredentials(): boolean {
     return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
   }
 
+  isConfigured(): boolean {
+    return Boolean((this.isMockOrSandbox && this.transporter) || this.hasSmtpCredentials());
+  }
+
   async send(payload: NotificationPayload): Promise<DeliveryResult> {
+    if (!this.isMockOrSandbox) {
+      recordLiveExternalProviderAttempt(this.channelName, payload.recipientAddress);
+    }
+
     const recipient = payload.recipientAddress;
     if (!recipient) {
       return {
         channel: 'email',
         success: false,
-        isTestMode: !this.isConfigured(),
+        isTestMode: this.isMockOrSandbox,
         error: 'No recipient email provided',
       };
     }
 
     if (!this.isConfigured() || !this.transporter) {
-      console.log(`[EmailProvider - TEST MODE] To: ${recipient} | Subject: ${payload.title} | Body: ${payload.message}`);
       return {
         channel: 'email',
-        success: true,
-        isTestMode: true,
+        success: false,
+        isTestMode: false,
         recipientAddress: recipient,
-        providerResponse: { mode: 'test_simulation', preview: payload.message },
+        error: 'Email provider is not configured (missing SMTP credentials)',
       };
     }
 
@@ -67,16 +87,18 @@ export class EmailProvider implements NotificationProvider {
       return {
         channel: 'email',
         success: true,
-        isTestMode: false,
+        isTestMode: this.isMockOrSandbox,
         recipientAddress: recipient,
-        providerResponse: { messageId: result.messageId },
+        providerResponse: this.isMockOrSandbox
+          ? { messageId: result.messageId, mode: 'sandbox_test_transport', message: (result as any).message }
+          : { messageId: result.messageId },
       };
     } catch (err: any) {
       console.error('[EmailProvider Error]', err.message);
       return {
         channel: 'email',
         success: false,
-        isTestMode: false,
+        isTestMode: this.isMockOrSandbox,
         recipientAddress: recipient,
         error: err.message,
       };

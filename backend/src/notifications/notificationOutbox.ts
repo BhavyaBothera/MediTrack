@@ -1,6 +1,13 @@
 import crypto from 'crypto';
 import { supabaseAdmin } from '../config/supabase';
 import { DeliveryResult, NotificationPayload, NotificationProvider } from './provider.interface';
+import {
+  TrustedSyntheticTestCapability,
+  buildTrustedSyntheticOutboxFlags,
+  isLiveExternalProvider,
+  isValidTrustedSyntheticCapability,
+  verifyTrustedSyntheticOutboxMetadata,
+} from './syntheticTestBoundary';
 
 export type OutboxState =
   | 'queued'
@@ -27,8 +34,10 @@ export interface OutboxMetadata {
   provider_response?: any;
   isSynthetic?: boolean;
   isTestMode?: boolean;
-  syntheticFixture?: boolean;
-  duplicateAttempt?: boolean;
+  synthetic_source?: string;
+  synthetic_suite?: string;
+  synthetic_notification_id?: string;
+  synthetic_hmac?: string;
 }
 
 export interface EnqueueOutboxParams {
@@ -45,22 +54,60 @@ export interface EnqueueOutboxParams {
   maxAttempts?: number;
   holdUntil?: Date | null;
   holdReason?: string | null;
-  isSynthetic?: boolean;
-  metadata?: Record<string, any>;
+}
+
+export interface NotificationOutboxOptions {
+  forbidLiveExternalProviders?: boolean;
+  syntheticOnlyMode?: boolean;
 }
 
 export class NotificationOutbox {
   private workerId: string;
   private client: any;
+  private forbidLiveExternalProviders: boolean;
+  private syntheticOnlyMode: boolean;
   private inFlightEnqueueMutex: Map<string, Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }>> = new Map();
 
-  constructor(customWorkerId?: string, customClient?: any) {
+  constructor(customWorkerId?: string, customClient?: any, options?: NotificationOutboxOptions) {
     this.workerId = customWorkerId || `worker_${process.pid}_${Math.random().toString(36).substring(2, 9)}`;
     this.client = customClient || supabaseAdmin;
+    this.forbidLiveExternalProviders = Boolean(options?.forbidLiveExternalProviders);
+    this.syntheticOnlyMode = Boolean(options?.syntheticOnlyMode);
   }
 
   public getWorkerId(): string {
     return this.workerId;
+  }
+
+  /**
+   * Preserves authenticated internal synthetic metadata only when verified by server HMAC.
+   */
+  private preserveTrustedSyntheticMetadata(meta: any, notificationId?: string): Partial<OutboxMetadata> {
+    if (verifyTrustedSyntheticOutboxMetadata(meta, notificationId)) {
+      return {
+        isSynthetic: true,
+        isTestMode: true,
+        synthetic_source: 'internal_test_capability',
+        synthetic_suite: meta.synthetic_suite,
+        synthetic_notification_id: meta.synthetic_notification_id || notificationId,
+        synthetic_hmac: meta.synthetic_hmac,
+      };
+    }
+    return {
+      isSynthetic: false,
+      isTestMode: false,
+    };
+  }
+
+  /**
+   * Enforces test-outbox invariant preventing real external providers from being invoked.
+   */
+  private assertSafeProviderForOutbox(provider: NotificationProvider): void {
+    if (this.forbidLiveExternalProviders && isLiveExternalProvider(provider)) {
+      throw new Error(
+        `[TEST ISOLATION VIOLATION] Refusing to invoke live external provider "${provider.channelName}" on test-isolated outbox "${this.workerId}".`
+      );
+    }
   }
 
   /**
@@ -89,6 +136,33 @@ export class NotificationOutbox {
    * 5. Completely eliminates check-then-insert race conditions across concurrent workers.
    */
   async enqueue(params: EnqueueOutboxParams): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+    if (this.syntheticOnlyMode) {
+      throw new Error(
+        `[TEST ISOLATION VIOLATION] Outbox "${this.workerId}" is in syntheticOnlyMode and refuses standard non-synthetic enqueue(). Use enqueueSyntheticTest().`
+      );
+    }
+    return this.enqueueWithMutex(params, undefined);
+  }
+
+  /**
+   * Internal test-only outbox enqueue requiring a non-serializable TrustedSyntheticTestCapability.
+   */
+  async enqueueSyntheticTest(
+    params: EnqueueOutboxParams,
+    syntheticCapability: TrustedSyntheticTestCapability
+  ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+    if (!isValidTrustedSyntheticCapability(syntheticCapability)) {
+      throw new Error(
+        '[SECURITY REJECTION] Refusing enqueueSyntheticTest(): A valid internal TrustedSyntheticTestCapability is required (and forbidden in production).'
+      );
+    }
+    return this.enqueueWithMutex(params, syntheticCapability);
+  }
+
+  private async enqueueWithMutex(
+    params: EnqueueOutboxParams,
+    syntheticCapability?: TrustedSyntheticTestCapability
+  ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
     const key = params.idempotencyKey;
 
     // Check if an enqueue operation for this idempotency key is already running in this process
@@ -102,7 +176,7 @@ export class NotificationOutbox {
       };
     }
 
-    const executionPromise = this.executeAtomicEnqueue(params);
+    const executionPromise = this.executeAtomicEnqueue(params, syntheticCapability);
     this.inFlightEnqueueMutex.set(key, executionPromise);
 
     try {
@@ -113,7 +187,8 @@ export class NotificationOutbox {
   }
 
   private async executeAtomicEnqueue(
-    params: EnqueueOutboxParams
+    params: EnqueueOutboxParams,
+    syntheticCapability?: TrustedSyntheticTestCapability
   ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
     const maxAttempts = params.maxAttempts || 3;
     const nowIso = new Date().toISOString();
@@ -149,12 +224,11 @@ export class NotificationOutbox {
       };
     }
 
-    const isSynthetic = Boolean(
-      params.isSynthetic ||
-      params.metadata?.isSynthetic ||
-      params.metadata?.isTestMode ||
-      params.metadata?.syntheticFixture
-    );
+    // Synthetic classification is strictly restricted to callers supplying a validated internal capability.
+    // Untrusted plain params/metadata fields are ignored/never honored.
+    const trustedSyntheticFlags: Partial<OutboxMetadata> = syntheticCapability
+      ? buildTrustedSyntheticOutboxFlags(params.idempotencyKey, params.notificationId, syntheticCapability)
+      : { isSynthetic: false, isTestMode: false };
 
     const initialMetadata: OutboxMetadata = {
       outbox_state: 'queued',
@@ -163,9 +237,7 @@ export class NotificationOutbox {
       max_attempts: maxAttempts,
       next_retry_at: nextRetryAt,
       hold_reason: params.holdReason || null,
-      isSynthetic,
-      isTestMode: isSynthetic,
-      syntheticFixture: Boolean(params.metadata?.syntheticFixture),
+      ...trustedSyntheticFlags,
     };
 
     const insertPayload: any = {
@@ -297,7 +369,7 @@ export class NotificationOutbox {
       processing_started_at: nowIso,
       worker_id: this.workerId,
       claim_token: claimToken,
-      isSynthetic: Boolean(meta.isSynthetic || meta.isTestMode || meta.syntheticFixture),
+      ...this.preserveTrustedSyntheticMetadata(meta, job.notification_id),
     };
 
     // 2. Atomic conditional CAS update:
@@ -380,11 +452,7 @@ export class NotificationOutbox {
 
       // Generate a unique cryptographic fencing token for this claim
       const claimToken = crypto.randomUUID();
-      const isSynthetic = Boolean(
-        meta.isSynthetic === true ||
-        meta.isTestMode === true ||
-        (meta as any).syntheticFixture === true
-      );
+      const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, log.notification_id);
 
       const updatedMeta: OutboxMetadata = {
         ...meta,
@@ -392,8 +460,7 @@ export class NotificationOutbox {
         processing_started_at: nowIso,
         worker_id: this.workerId,
         claim_token: claimToken,
-        isSynthetic,
-        isTestMode: isSynthetic,
+        ...trustedSyntheticFlags,
       };
 
       // Atomic conditional update to claim job using Postgres JSON containment compare-and-swap
@@ -425,6 +492,10 @@ export class NotificationOutbox {
     providers: Map<string, NotificationProvider>,
     limit = 20
   ): Promise<{ processed: number; successful: number; failed: number }> {
+    for (const provider of providers.values()) {
+      this.assertSafeProviderForOutbox(provider);
+    }
+
     const claimed = await this.claimBatch(limit);
     let successful = 0;
     let failed = 0;
@@ -471,32 +542,29 @@ export class NotificationOutbox {
     provider: NotificationProvider,
     pushSubscription?: any
   ): Promise<DeliveryResult> {
+    this.assertSafeProviderForOutbox(provider);
+
     const meta = job.provider_response as OutboxMetadata;
     const notif = job.notification;
     const recipient = job.recipient_address || '';
 
     // Enforce test-only notification dispatch isolation:
     // Synthetic test notifications must never enter live email, SMS, WhatsApp, or push delivery pipelines.
-    // Classification relies STRICTLY on explicit, trusted, per-notification test metadata (isSynthetic).
-    // TEST_EXECUTION_AUTHORIZED=true, in-app read status, and user-controlled strings (titles, emails)
+    // Classification relies STRICTLY on HMAC-verified internal synthetic metadata originated by TrustedSyntheticTestCapability.
+    // TEST_EXECUTION_AUTHORIZED=true, in-app read status, unverified metadata booleans, and user-controlled strings
     // are NEVER used as security boundaries.
-    const isExplicitlySynthetic = Boolean(
-      meta?.isSynthetic === true ||
-      meta?.isTestMode === true ||
-      (meta as any)?.syntheticFixture === true ||
-      job.is_synthetic === true
-    );
+    const isExplicitlySynthetic = verifyTrustedSyntheticOutboxMetadata(meta, job.notification_id);
 
     if (isExplicitlySynthetic) {
       const attempts = (meta?.attempts || 0) + 1;
       const claimToken = meta?.claim_token;
+      const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, job.notification_id);
 
       const successMeta: OutboxMetadata = {
         ...meta,
         outbox_state: 'delivered',
         attempts,
-        isSynthetic: true,
-        isTestMode: true,
+        ...trustedSyntheticFlags,
         provider_response: {
           isSynthetic: true,
           isTestMode: true,
@@ -661,7 +729,8 @@ export class NotificationOutbox {
     errorMessage: string
   ): Promise<DeliveryResult> {
     const claimToken = meta.claim_token;
-    const isSynthetic = Boolean(meta.isSynthetic === true || meta.isTestMode === true || (meta as any).syntheticFixture === true);
+    const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, job.notification_id);
+    const isSynthetic = Boolean(trustedSyntheticFlags.isSynthetic);
 
     if (attempts < maxAttempts) {
       // Bounded exponential backoff: base 2s * 2^(attempts-1), capped at 5 minutes
@@ -674,8 +743,7 @@ export class NotificationOutbox {
         attempts,
         next_retry_at: nextRetryAt,
         last_error: errorMessage,
-        isSynthetic,
-        isTestMode: isSynthetic,
+        ...trustedSyntheticFlags,
       };
 
       let updateQuery = this.client
@@ -726,8 +794,7 @@ export class NotificationOutbox {
         outbox_state: 'dead_letter',
         attempts,
         last_error: errorMessage,
-        isSynthetic,
-        isTestMode: isSynthetic,
+        ...trustedSyntheticFlags,
       };
 
       let updateQuery = this.client
@@ -801,7 +868,7 @@ export class NotificationOutbox {
 
     const { data: processingLogs, error } = await this.client
       .from('notification_delivery_logs')
-      .select('id, status, provider_response')
+      .select('id, notification_id, status, provider_response')
       .eq('status', 'pending');
 
     if (error || !processingLogs || processingLogs.length === 0) {
@@ -819,7 +886,7 @@ export class NotificationOutbox {
         const currentWorkerId = meta.worker_id;
         const recoveryAttempts = (meta.recovery_attempts || 0) + 1;
         const nowIso = new Date().toISOString();
-        const isSynthetic = Boolean(meta.isSynthetic === true || meta.isTestMode === true || (meta as any).syntheticFixture === true);
+        const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, log.notification_id);
 
         console.warn(
           `[NotificationOutbox] Worker crash recovery: Reclaiming stalled job ${log.id} ` +
@@ -835,8 +902,7 @@ export class NotificationOutbox {
           last_recovery_at: nowIso,
           last_recovery_worker: this.workerId,
           last_error: `Recovered after worker stall / timeout (Previous Worker: ${currentWorkerId || 'unknown'}, Claim Token: ${currentClaimToken || 'none'})`,
-          isSynthetic,
-          isTestMode: isSynthetic,
+          ...trustedSyntheticFlags,
         };
 
         // Conditional CAS update requiring exact current state, worker_id, and claim_token

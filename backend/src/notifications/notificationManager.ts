@@ -8,6 +8,11 @@ import { PushProvider } from './pushProvider';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from './provider.interface';
 import { notificationOutbox, NotificationOutbox } from './notificationOutbox';
 import { localToUtc } from '../utils/timezone';
+import {
+  TrustedSyntheticTestCapability,
+  isLiveExternalProvider,
+  isValidTrustedSyntheticCapability,
+} from './syntheticTestBoundary';
 
 export interface QuietHoursEvaluation {
   inQuietHours: boolean;
@@ -110,22 +115,68 @@ export function evaluateQuietHours(
   return { inQuietHours: false };
 }
 
+export interface PublicNotifyUserParams {
+  recipientId: string;
+  patientId: string;
+  type:
+    | 'initial_reminder'
+    | 'follow_up_reminder'
+    | 'caretaker_overdue_alert'
+    | 'caretaker_late_confirmation'
+    | 'low_stock_alert'
+    | 'refill_reminder'
+    | 'system';
+  title: string;
+  message: string;
+  severity?: 'info' | 'warning' | 'critical';
+  doseId?: string;
+  medicineId?: string;
+  channelsOverride?: string[];
+}
+
+export interface NotificationManagerOptions {
+  requireMockOrSandboxExternalProviders?: boolean;
+}
+
 export class NotificationManager {
   private providers: Map<string, NotificationProvider> = new Map();
   private client: any;
   private outbox: NotificationOutbox;
+  private requireMockOrSandboxExternalProviders: boolean;
 
-  constructor(customClient?: any, customOutbox?: NotificationOutbox) {
+  constructor(
+    customClient?: any,
+    customOutbox?: NotificationOutbox,
+    customProviders?: Map<string, NotificationProvider>,
+    options?: NotificationManagerOptions
+  ) {
     this.client = customClient || supabaseAdmin;
     this.outbox = customOutbox || notificationOutbox;
-    this.registerProvider(new InAppProvider());
-    this.registerProvider(new EmailProvider());
-    this.registerProvider(new WhatsAppProvider());
-    this.registerProvider(new SMSProvider());
-    this.registerProvider(new PushProvider());
+    this.requireMockOrSandboxExternalProviders = Boolean(options?.requireMockOrSandboxExternalProviders);
+
+    if (customProviders) {
+      for (const [, provider] of customProviders.entries()) {
+        this.registerProvider(provider);
+      }
+    } else if (!this.requireMockOrSandboxExternalProviders) {
+      this.registerProvider(new InAppProvider(this.client));
+      this.registerProvider(new EmailProvider());
+      this.registerProvider(new WhatsAppProvider());
+      this.registerProvider(new SMSProvider());
+      this.registerProvider(new PushProvider());
+    } else {
+      throw new Error(
+        '[TEST ISOLATION VIOLATION] NotificationManager initialized with requireMockOrSandboxExternalProviders=true must explicitly inject safe mock/sandbox providers.'
+      );
+    }
   }
 
   private registerProvider(provider: NotificationProvider) {
+    if (this.requireMockOrSandboxExternalProviders && isLiveExternalProvider(provider)) {
+      throw new Error(
+        `[TEST ISOLATION VIOLATION] Isolated NotificationManager cannot register live external provider "${provider.channelName}".`
+      );
+    }
     this.providers.set(provider.channelName, provider);
   }
 
@@ -143,50 +194,49 @@ export class NotificationManager {
       const isConfig = provider.isConfigured();
       status[name] = {
         configured: isConfig,
-        mode: isConfig ? 'LIVE' : (name === 'in_app' ? 'LIVE' : 'SIMULATED_TEST_MODE'),
+        mode: provider.isMockOrSandbox ? 'SIMULATED_TEST_MODE' : (isConfig ? 'LIVE' : (name === 'in_app' ? 'LIVE' : 'UNCONFIGURED')),
       };
     }
     return status;
   }
 
   /**
-   * Dispatches a notification to a user across their configured channels.
-   * Handles:
-   * - In-app immediate persistence
-   * - Quiet-hour suppression / queueing for external channels
-   * - Critical alert bypass
-   * - Outbox queueing with atomic state transitions and idempotency
+   * Public application notification dispatch.
+   * Always dispatches non-synthetic notifications and strictly ignores any spoofed
+   * synthetic-control fields even if passed dynamically at runtime.
    */
-  async notifyUser(params: {
-    recipientId: string;
-    patientId: string;
-    type:
-      | 'initial_reminder'
-      | 'follow_up_reminder'
-      | 'caretaker_overdue_alert'
-      | 'caretaker_late_confirmation'
-      | 'low_stock_alert'
-      | 'refill_reminder'
-      | 'system';
-    title: string;
-    message: string;
-    severity?: 'info' | 'warning' | 'critical';
-    doseId?: string;
-    medicineId?: string;
-    channelsOverride?: string[];
-    isSynthetic?: boolean;
-    isTestMode?: boolean;
-    metadata?: Record<string, any>;
-  }): Promise<{ notificationId: string; results: DeliveryResult[] }> {
+  async notifyUser(params: PublicNotifyUserParams): Promise<{ notificationId: string; results: DeliveryResult[] }> {
+    return this.dispatchNotification(params, undefined);
+  }
+
+  /**
+   * Dedicated internal mechanism for test infrastructure to dispatch isolated synthetic notifications.
+   * Requires a non-serializable TrustedSyntheticTestCapability (unavailable in NODE_ENV=production).
+   */
+  async notifySyntheticTest(
+    params: PublicNotifyUserParams,
+    syntheticCapability: TrustedSyntheticTestCapability
+  ): Promise<{ notificationId: string; results: DeliveryResult[] }> {
+    if (!isValidTrustedSyntheticCapability(syntheticCapability)) {
+      throw new Error(
+        '[SECURITY REJECTION] notifySyntheticTest() requires a valid internal TrustedSyntheticTestCapability and is prohibited in production.'
+      );
+    }
+    return this.dispatchNotification(params, syntheticCapability);
+  }
+
+  /**
+   * Shared dispatch orchestration handling in-app persistence, quiet hours, critical bypass, and persistent outbox enqueueing.
+   */
+  private async dispatchNotification(
+    params: PublicNotifyUserParams,
+    syntheticCapability?: TrustedSyntheticTestCapability
+  ): Promise<{ notificationId: string; results: DeliveryResult[] }> {
     const severity = params.severity || 'info';
     const isCritical = severity === 'critical' || params.type === 'caretaker_overdue_alert';
 
-    // Synthetic test isolation relies strictly on explicit trusted metadata
     const isSynthetic = Boolean(
-      params.isSynthetic === true ||
-      params.isTestMode === true ||
-      params.metadata?.isSynthetic === true ||
-      params.metadata?.isTestMode === true
+      syntheticCapability && isValidTrustedSyntheticCapability(syntheticCapability)
     );
 
     // 1. Fetch recipient profile and preferences
@@ -257,6 +307,12 @@ export class NotificationManager {
       const provider = this.providers.get(channel);
       if (!provider) continue;
 
+      if (isSynthetic && isLiveExternalProvider(provider)) {
+        throw new Error(
+          `[TEST ISOLATION VIOLATION] Refusing to process synthetic notification via live external provider "${channel}". Inject mock/sandbox providers into NotificationManager.`
+        );
+      }
+
       let recipientAddress = recipient?.email;
       if (channel === 'whatsapp' || channel === 'sms') {
         recipientAddress = recipient?.phone;
@@ -310,6 +366,19 @@ export class NotificationManager {
         continue;
       }
 
+      const enqueuePayload = {
+        notificationId,
+        channel: channel as any,
+        recipientId: params.recipientId,
+        patientId: params.patientId,
+        type: params.type,
+        title: params.title,
+        message: params.message,
+        severity,
+        recipientAddress,
+        idempotencyKey,
+      };
+
       // External Channels: Check Quiet Hours
       // Critical alerts bypass quiet hours; non-critical alerts are queued and held until quiet hours end
       if (!isCritical && quietEval.inQuietHours) {
@@ -318,33 +387,21 @@ export class NotificationManager {
           `[NotificationManager] User ${params.recipientId} in quiet hours (${preferences?.quiet_hours_start}-${preferences?.quiet_hours_end} ${recipientTimezone}). Holding ${channel} until ${quietEval.quietEndUtc?.toISOString()}.`
         );
 
-        // Queue in outbox with holdUntil set to quietEndUtc
-        const { outboxId } = await this.outbox.enqueue({
-          notificationId,
-          channel: channel as any,
-          recipientId: params.recipientId,
-          patientId: params.patientId,
-          type: params.type,
-          title: params.title,
-          message: params.message,
-          severity,
-          recipientAddress,
-          idempotencyKey,
-          holdUntil: quietEval.quietEndUtc,
-          holdReason: 'quiet_hours',
-          isSynthetic,
-          metadata: {
-            pushSubscription: preferences?.push_subscription,
-            isSynthetic,
-            isTestMode: isSynthetic,
-            ...params.metadata,
-          },
-        });
+        const { outboxId } = isSynthetic
+          ? await this.outbox.enqueueSyntheticTest(
+              { ...enqueuePayload, holdUntil: quietEval.quietEndUtc, holdReason: 'quiet_hours' },
+              syntheticCapability!
+            )
+          : await this.outbox.enqueue({
+              ...enqueuePayload,
+              holdUntil: quietEval.quietEndUtc,
+              holdReason: 'quiet_hours',
+            });
 
         results.push({
           channel: channel as any,
           success: true,
-          isTestMode: false,
+          isTestMode: isSynthetic,
           recipientAddress,
           providerResponse: {
             held: true,
@@ -358,25 +415,9 @@ export class NotificationManager {
 
       // External Channels: Immediate dispatch through persistent outbox
       try {
-        const { outboxId, isDuplicate } = await this.outbox.enqueue({
-          notificationId,
-          channel: channel as any,
-          recipientId: params.recipientId,
-          patientId: params.patientId,
-          type: params.type,
-          title: params.title,
-          message: params.message,
-          severity,
-          recipientAddress,
-          idempotencyKey,
-          isSynthetic,
-          metadata: {
-            pushSubscription: preferences?.push_subscription,
-            isSynthetic,
-            isTestMode: isSynthetic,
-            ...params.metadata,
-          },
-        });
+        const { outboxId, isDuplicate } = isSynthetic
+          ? await this.outbox.enqueueSyntheticTest(enqueuePayload, syntheticCapability!)
+          : await this.outbox.enqueue(enqueuePayload);
 
         if (isDuplicate) {
           console.log(`[NotificationManager] Duplicate notification suppressed by idempotency key: ${idempotencyKey}`);
@@ -400,7 +441,7 @@ export class NotificationManager {
         results.push({
           channel: channel as any,
           success: false,
-          isTestMode: false,
+          isTestMode: isSynthetic,
           error: sendErr.message,
         });
       }

@@ -3,6 +3,10 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { inventoryService } from '../services/inventoryService';
 import { authorizePatientAccess } from '../middleware/rbac';
 import { supabaseAdmin } from '../config/supabase';
+import {
+  assertNoSyntheticControlFields,
+  UntrustedSyntheticControlError,
+} from '../notifications/syntheticTestBoundary';
 
 export class InventoryController {
   async getInventory(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -46,6 +50,8 @@ export class InventoryController {
 
   async refillStock(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'inventory refill body', { forbidMetadataObject: true });
+
       const { medicineId, quantity, note, newThreshold } = req.body;
       const patientId = req.body.patientId || req.user?.id;
 
@@ -69,12 +75,15 @@ export class InventoryController {
 
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 
   async adjustStock(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'inventory adjustment body', { forbidMetadataObject: true });
+
       const { medicineId, quantityChange, note, newThreshold } = req.body;
       const patientId = req.body.patientId || req.user?.id;
 
@@ -98,7 +107,8 @@ export class InventoryController {
 
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 }

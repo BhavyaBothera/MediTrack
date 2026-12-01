@@ -1,7 +1,23 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { supabaseAdmin } from '../config/supabase';
-import { notificationManager } from '../notifications/notificationManager';
+import { notificationManager, PublicNotifyUserParams } from '../notifications/notificationManager';
+import {
+  assertNoSyntheticControlFields,
+  UntrustedSyntheticControlError,
+} from '../notifications/syntheticTestBoundary';
+
+const ALLOWED_TRIGGER_TYPES = new Set<PublicNotifyUserParams['type']>([
+  'initial_reminder',
+  'follow_up_reminder',
+  'caretaker_overdue_alert',
+  'caretaker_late_confirmation',
+  'low_stock_alert',
+  'refill_reminder',
+  'system',
+]);
+
+const ALLOWED_CHANNELS = new Set(['in_app', 'email', 'whatsapp', 'sms', 'push']);
 
 export class NotificationController {
   async getNotifications(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -92,6 +108,8 @@ export class NotificationController {
 
   async updatePreferences(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'preferences update body', { forbidMetadataObject: true });
+
       const { in_app_enabled, email_enabled, whatsapp_enabled, sms_enabled, push_enabled, quiet_hours_start, quiet_hours_end, push_subscription } = req.body;
 
       const { data, error } = await supabaseAdmin
@@ -114,7 +132,8 @@ export class NotificationController {
       if (error) throw error;
       res.json({ success: true, preferences: data });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 
@@ -128,12 +147,25 @@ export class NotificationController {
   }
 
   /**
-   * Safe test trigger: Allows immediate testing of notification delivery pipeline
+   * Notification trigger endpoint: Dispatches via the standard non-synthetic application path.
+   * Rejects any user-supplied synthetic/test-suppression control fields or untrusted metadata.
    */
   async testTrigger(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { type, channel } = req.body;
-      const notifType = type || 'initial_reminder';
+      assertNoSyntheticControlFields(req.body, 'notification trigger body', { forbidMetadataObject: true });
+
+      const { type, channel } = req.body || {};
+      const notifType: PublicNotifyUserParams['type'] = type || 'initial_reminder';
+
+      if (!ALLOWED_TRIGGER_TYPES.has(notifType)) {
+        res.status(400).json({ success: false, error: `Invalid notification type "${notifType}"` });
+        return;
+      }
+
+      if (channel !== undefined && !ALLOWED_CHANNELS.has(channel)) {
+        res.status(400).json({ success: false, error: `Invalid notification channel "${channel}"` });
+        return;
+      }
 
       const result = await notificationManager.notifyUser({
         recipientId: req.user!.id,
@@ -147,7 +179,8 @@ export class NotificationController {
 
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 }

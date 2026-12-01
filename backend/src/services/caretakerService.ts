@@ -1,5 +1,5 @@
 import { supabaseAdmin } from '../config/supabase';
-import { notificationManager } from '../notifications/notificationManager';
+import { notificationManager, NotificationManager } from '../notifications/notificationManager';
 import { CaretakerPermissionLevel } from '../types';
 
 export interface InviteCaretakerDTO {
@@ -18,19 +18,27 @@ export interface InviteCaretakerDTO {
 }
 
 export class CaretakerService {
+  private client: any;
+  private notifier: NotificationManager;
+
+  constructor(deps?: { client?: any; notificationManager?: NotificationManager }) {
+    this.client = deps?.client || supabaseAdmin;
+    this.notifier = deps?.notificationManager || notificationManager;
+  }
+
   /**
    * Patient invites a caretaker
    */
   async inviteCaretaker(patientId: string, data: InviteCaretakerDTO, patientName: string): Promise<any> {
     // Check if caretaker profile already exists for this email
-    const { data: existingUser } = await supabaseAdmin
+    const { data: existingUser } = await this.client
       .from('profiles')
       .select('id')
       .eq('email', data.inviteEmail)
       .single();
 
     // Insert relationship
-    const { data: relationship, error: relError } = await supabaseAdmin
+    const { data: relationship, error: relError } = await this.client
       .from('patient_caretaker_relationships')
       .insert({
         patient_id: patientId,
@@ -48,7 +56,7 @@ export class CaretakerService {
     }
 
     // Insert permissions
-    const { error: permError } = await supabaseAdmin
+    const { error: permError } = await this.client
       .from('caretaker_permissions')
       .insert({
         relationship_id: relationship.id,
@@ -67,9 +75,9 @@ export class CaretakerService {
       console.error('[CaretakerService] Error setting permissions:', permError);
     }
 
-    // Send invitation email or notification if user exists
+    // Send invitation email or notification if user exists (always standard non-synthetic application path)
     if (existingUser) {
-      await notificationManager.notifyUser({
+      await this.notifier.notifyUser({
         recipientId: existingUser.id,
         patientId,
         type: 'system',
@@ -86,7 +94,7 @@ export class CaretakerService {
    * List caretakers for a patient
    */
   async getPatientCaretakers(patientId: string): Promise<any[]> {
-    const { data, error } = await supabaseAdmin
+    const { data, error } = await this.client
       .from('patient_caretaker_relationships')
       .select(`
         *,
@@ -109,7 +117,7 @@ export class CaretakerService {
    * List authorized patients for a caretaker
    */
   async getCaretakerPatients(caretakerId: string): Promise<any[]> {
-    const { data, error } = await supabaseAdmin
+    const { data, error } = await this.client
       .from('patient_caretaker_relationships')
       .select(`
         *,
@@ -135,7 +143,7 @@ export class CaretakerService {
    * Accept an invitation
    */
   async acceptInvitation(inviteToken: string, caretakerUserId: string): Promise<any> {
-    const { data: rel, error } = await supabaseAdmin
+    const { data: rel, error } = await this.client
       .from('patient_caretaker_relationships')
       .select('*')
       .eq('invite_token', inviteToken)
@@ -145,7 +153,7 @@ export class CaretakerService {
       throw new Error('Invalid or expired invitation token');
     }
 
-    const { data: updated, error: updateErr } = await supabaseAdmin
+    const { data: updated, error: updateErr } = await this.client
       .from('patient_caretaker_relationships')
       .update({
         caretaker_id: caretakerUserId,
@@ -159,7 +167,7 @@ export class CaretakerService {
     if (updateErr) throw updateErr;
 
     // Notify patient
-    await notificationManager.notifyUser({
+    await this.notifier.notifyUser({
       recipientId: rel.patient_id,
       patientId: rel.patient_id,
       type: 'system',
@@ -175,7 +183,7 @@ export class CaretakerService {
    * Revoke caretaker access immediately
    */
   async revokeCaretaker(relationshipId: string, patientId: string): Promise<void> {
-    const { error } = await supabaseAdmin
+    const { error } = await this.client
       .from('patient_caretaker_relationships')
       .update({ status: 'revoked' })
       .eq('id', relationshipId)

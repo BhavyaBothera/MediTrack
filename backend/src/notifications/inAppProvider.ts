@@ -3,6 +3,13 @@ import { supabaseAdmin } from '../config/supabase';
 
 export class InAppProvider implements NotificationProvider {
   channelName = 'in_app' as const;
+  readonly isMockOrSandbox: boolean;
+  private client: any;
+
+  constructor(customClient?: any) {
+    this.client = customClient || supabaseAdmin;
+    this.isMockOrSandbox = Boolean(customClient);
+  }
 
   isConfigured(): boolean {
     return true; // Always available
@@ -12,7 +19,7 @@ export class InAppProvider implements NotificationProvider {
     try {
       // In-app notifications are stored in public.notifications
       // Mark notification as delivered in DB
-      await supabaseAdmin
+      await this.client
         .from('notifications')
         .update({ status: 'delivered' })
         .eq('id', payload.notificationId);

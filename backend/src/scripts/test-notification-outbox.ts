@@ -1,14 +1,24 @@
+import crypto from 'crypto';
 import { assertSafeExecutionEnvironment } from '../utils/environmentGuard';
 import { supabaseAdmin } from '../config/supabase';
-import { NotificationOutbox, notificationOutbox } from '../notifications/notificationOutbox';
-import { notificationManager, evaluateQuietHours } from '../notifications/notificationManager';
+import { NotificationOutbox } from '../notifications/notificationOutbox';
+import { NotificationManager, evaluateQuietHours } from '../notifications/notificationManager';
+import { InAppProvider } from '../notifications/inAppProvider';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from '../notifications/provider.interface';
+import {
+  activateRealProviderTripwire,
+  cleanupSyntheticTestResources,
+  createSafeMockExternalProvider,
+  createTrustedSyntheticCapability,
+  deactivateRealProviderTripwire,
+} from '../notifications/syntheticTestBoundary';
 import { analyticsService } from '../services/analyticsService';
 
 assertSafeExecutionEnvironment('Notification Outbox & Quiet Hours Test Suite');
 
 class MockFailingProvider implements NotificationProvider {
   channelName = 'email' as const;
+  readonly isMockOrSandbox = true;
   public failAttempts = 0;
   public maxFails = 2;
 
@@ -31,20 +41,33 @@ class MockFailingProvider implements NotificationProvider {
   }
 }
 
-class MockPermanentFailProvider implements NotificationProvider {
-  channelName = 'sms' as const;
-  isConfigured(): boolean {
-    return true;
-  }
-  async send(payload: NotificationPayload): Promise<DeliveryResult> {
-    throw new Error('Fatal SMS provider rejection: Unregistered Sender ID');
-  }
-}
-
 async function runNotificationOutboxTests() {
   console.log('========================================================================');
   console.log(' MEDITRACK – P0 NOTIFICATION OUTBOX, IDEMPOTENCY & FENCING TEST SUITE');
   console.log('========================================================================\n');
+
+  activateRealProviderTripwire('test-notification-outbox');
+  const testCap = createTrustedSyntheticCapability('test-notification-outbox');
+
+  const mockEmailProvider = createSafeMockExternalProvider('email');
+  const mockWhatsAppProvider = createSafeMockExternalProvider('whatsapp');
+  const mockSmsProvider = createSafeMockExternalProvider('sms');
+  const mockPushProvider = createSafeMockExternalProvider('push');
+
+  const safeProvidersMap = new Map<string, NotificationProvider>([
+    ['in_app', new InAppProvider(supabaseAdmin)],
+    ['email', mockEmailProvider],
+    ['whatsapp', mockWhatsAppProvider],
+    ['sms', mockSmsProvider],
+    ['push', mockPushProvider],
+  ]);
+
+  const testOutbox = new NotificationOutbox('outbox_suite_primary_worker', supabaseAdmin, {
+    forbidLiveExternalProviders: true,
+  });
+  const testManager = new NotificationManager(supabaseAdmin, testOutbox, safeProvidersMap, {
+    requireMockOrSandboxExternalProviders: true,
+  });
 
   let passed = 0;
   let failed = 0;
@@ -59,42 +82,45 @@ async function runNotificationOutboxTests() {
     }
   }
 
-  // Track created fixtures for deterministic cleanup
+  // Track ALL created fixtures for deterministic error-checked cleanup
   let patientId = '';
-  let medicineId = '';
-  let scheduleId = '';
-  let doseId = '';
+  let patientAlphaId = '';
+  let patientBetaId = '';
   const createdNotificationIds: string[] = [];
   const createdOutboxIds: string[] = [];
 
+  let fatalError = '';
   try {
     // -------------------------------------------------------------------------
-    // SETUP: Provision Dedicated Synthetic Test Fixtures (Defect 5 Isolation)
+    // SETUP: Provision Dedicated Synthetic Test Fixtures (RFC 2606 .invalid domain)
     // -------------------------------------------------------------------------
     console.log('--- SETUP: PROVISIONING ISOLATED SYNTHETIC TEST FIXTURE ---');
     const timestamp = Date.now();
-    const testEmail = `outbox_fixture_${timestamp}@meditrack.test`;
+    const testEmail = `outbox_fixture_${timestamp}@synthetic.invalid`;
 
     const { data: userAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
       email: testEmail,
       password: 'Password@123',
       email_confirm: true,
-      user_metadata: { full_name: 'Outbox Test Patient', role: 'patient' },
+      user_metadata: { full_name: 'Outbox Synthetic Patient', role: 'patient' },
     });
 
     if (authErr || !userAuth?.user?.id) {
-      throw new Error(`Failed to create test user for outbox suite: ${authErr?.message}`);
+      throw new Error(`Failed to create test user for outbox suite: ${authErr?.message || 'Unknown error'}`);
     }
 
     patientId = userAuth.user.id;
 
-    await supabaseAdmin.from('profiles').insert({
+    const { error: profErr } = await supabaseAdmin.from('profiles').insert({
       id: patientId,
       email: testEmail,
-      full_name: 'Outbox Test Patient',
+      full_name: 'Outbox Synthetic Patient',
       role: 'patient',
       timezone: 'Asia/Kolkata',
     });
+    if (profErr) {
+      throw new Error(`Failed to provision test profile: ${profErr.message}`);
+    }
 
     // Create test medicine, schedule, and dose
     const today = new Date().toISOString().split('T')[0];
@@ -117,7 +143,7 @@ async function runNotificationOutboxTests() {
     if (medErr || !med) {
       throw new Error(`Failed to provision test medicine: ${medErr?.message}`);
     }
-    medicineId = med.id;
+    const medicineId = med.id;
 
     const { data: sched, error: schedErr } = await supabaseAdmin
       .from('medication_schedules')
@@ -134,14 +160,13 @@ async function runNotificationOutboxTests() {
     if (schedErr || !sched) {
       throw new Error(`Failed to provision test schedule: ${schedErr?.message}`);
     }
-    scheduleId = sched.id;
 
     const { data: dose, error: doseErr } = await supabaseAdmin
       .from('scheduled_doses')
       .insert({
         patient_id: patientId,
         medicine_id: medicineId,
-        schedule_id: scheduleId,
+        schedule_id: sched.id,
         scheduled_date: today,
         scheduled_time: '09:00:00',
         scheduled_timestamp: new Date().toISOString(),
@@ -155,16 +180,16 @@ async function runNotificationOutboxTests() {
     if (doseErr || !dose) {
       throw new Error(`Failed to provision test dose: ${doseErr?.message}`);
     }
-    doseId = dose.id;
+    const doseId = dose.id;
 
     console.log(`Isolated synthetic test patient: ${testEmail} (ID: ${patientId})\n`);
 
     // -------------------------------------------------------------------------
-    // 1. Defect 2: Real Database 20-Worker Concurrency Enqueue Test Across Separate Instances
+    // 1. Real Database 20-Worker Concurrency Enqueue Test Across Separate Instances
     // -------------------------------------------------------------------------
     console.log('--- 1. DATABASE-ENFORCED OUTBOX IDEMPOTENCY: 20 CONCURRENT ENQUEUE CALLS (SEPARATE INSTANCES) ---');
 
-    const { data: notif1 } = await supabaseAdmin
+    const { data: notif1, error: notif1Err } = await supabaseAdmin
       .from('notifications')
       .insert({
         recipient_id: patientId,
@@ -178,28 +203,37 @@ async function runNotificationOutboxTests() {
       .select('id')
       .single();
 
-    const notifId1 = notif1!.id;
+    if (notif1Err || !notif1) {
+      throw new Error(`Failed to insert notif1: ${notif1Err?.message}`);
+    }
+    const notifId1 = notif1.id;
     createdNotificationIds.push(notifId1);
 
     const concurrentKey = NotificationOutbox.generateIdempotencyKey('initial_reminder', patientId, doseId, 'email');
 
-    console.log(`Firing 20 simultaneous enqueue attempts across 20 SEPARATE NotificationOutbox instances with key: ${concurrentKey}`);
+    console.log(`Firing 20 simultaneous enqueueSyntheticTest attempts across 20 SEPARATE instances with key: ${concurrentKey}`);
     const parallelCount = 20;
-    const workerInstances = Array.from({ length: parallelCount }, (_, i) => new NotificationOutbox(`separate_worker_${i}`));
+    const workerInstances = Array.from(
+      { length: parallelCount },
+      (_, i) => new NotificationOutbox(`separate_worker_${i}`, supabaseAdmin, { forbidLiveExternalProviders: true })
+    );
     const enqueuePromises = workerInstances.map(inst =>
-      inst.enqueue({
-        notificationId: notifId1,
-        channel: 'email',
-        recipientId: patientId,
-        patientId: patientId,
-        type: 'initial_reminder',
-        title: 'Concurrent Enqueue Test',
-        message: 'Testing 20 simultaneous enqueue attempts across separate worker instances',
-        severity: 'info',
-        recipientAddress: 'test_concurrent@example.com',
-        idempotencyKey: concurrentKey,
-        maxAttempts: 3,
-      })
+      inst.enqueueSyntheticTest(
+        {
+          notificationId: notifId1,
+          channel: 'email',
+          recipientId: patientId,
+          patientId: patientId,
+          type: 'initial_reminder',
+          title: 'Concurrent Enqueue Test',
+          message: 'Testing 20 simultaneous enqueue attempts across separate worker instances',
+          severity: 'info',
+          recipientAddress: testEmail,
+          idempotencyKey: concurrentKey,
+          maxAttempts: 3,
+        },
+        testCap
+      )
     );
 
     const enqueueResults = await Promise.all(enqueuePromises);
@@ -227,7 +261,6 @@ async function runNotificationOutboxTests() {
     const winningOutboxId = enqueueResults[0].outboxId;
     createdOutboxIds.push(winningOutboxId);
 
-    // Verify database row count
     const { data: dbLogs } = await supabaseAdmin
       .from('notification_delivery_logs')
       .select('id')
@@ -241,47 +274,45 @@ async function runNotificationOutboxTests() {
     );
 
     // -------------------------------------------------------------------------
-    // 1.1 Defect 1: Missing Column / Schema Cache Refusal Test (P0-1)
+    // 1.1 Missing Column / Schema Cache Refusal Test (P0-1)
     // -------------------------------------------------------------------------
     console.log('\n--- 1.1 TESTING MISSING COLUMN / SCHEMA CACHE REFUSAL (P0-1) ---');
-    const outboxSchemaTest = new NotificationOutbox('schema_cache_test_worker');
+    const schemaErrorMockClient = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: null,
+              error: { code: 'PGRST204', message: 'Could not find the "idempotency_key" column in schema cache' },
+            }),
+          }),
+        }),
+      }),
+    };
+    const outboxSchemaTest = new NotificationOutbox('schema_cache_test_worker', schemaErrorMockClient, {
+      forbidLiveExternalProviders: true,
+    });
     let schemaCacheErrorCaught = false;
     let schemaCacheErrorMsg = '';
 
-    const origFrom = supabaseAdmin.from;
-    (supabaseAdmin as any).from = (table: string) => {
-      if (table === 'notification_delivery_logs') {
-        return {
-          select: () => ({
-            eq: () => ({
-              maybeSingle: async () => ({
-                data: null,
-                error: { code: 'PGRST204', message: 'Could not find the "idempotency_key" column in schema cache' }
-              })
-            })
-          })
-        };
-      }
-      return origFrom.call(supabaseAdmin, table);
-    };
-
     try {
-      await outboxSchemaTest.enqueue({
-        notificationId: notifId1,
-        channel: 'email',
-        recipientId: patientId,
-        patientId: patientId,
-        type: 'schema_test',
-        title: 'Schema Test',
-        message: 'Testing schema refusal',
-        severity: 'info',
-        idempotencyKey: `schema:refusal:${Date.now()}`,
-      });
+      await outboxSchemaTest.enqueueSyntheticTest(
+        {
+          notificationId: notifId1,
+          channel: 'email',
+          recipientId: patientId,
+          patientId: patientId,
+          type: 'schema_test',
+          title: 'Schema Test',
+          message: 'Testing schema refusal',
+          severity: 'info',
+          idempotencyKey: `schema:refusal:${Date.now()}`,
+        },
+        testCap
+      );
     } catch (err: any) {
       schemaCacheErrorCaught = true;
       schemaCacheErrorMsg = err.message;
-    } finally {
-      (supabaseAdmin as any).from = origFrom;
     }
 
     assert(
@@ -293,8 +324,8 @@ async function runNotificationOutboxTests() {
     // -------------------------------------------------------------------------
     // 2. Outbox State Machine & Fencing Claim Verification
     // -------------------------------------------------------------------------
-    console.log('\n--- 2. TESTING ATOMIC BATCH CLAIM & FENCING TOKEN GENERATION ---');
-    const claimedJobs = await notificationOutbox.claimBatch(10);
+    console.log('\n--- 2. TESTING ATOMIC BATCH CLAIM, FENCING TOKEN & SYNTHETIC ISOLATION ---');
+    const claimedJobs = await testOutbox.claimBatch(10);
     const claimedJob = claimedJobs.find(j => j.id === winningOutboxId);
 
     assert(
@@ -306,18 +337,21 @@ async function runNotificationOutboxTests() {
       Boolean(claimedJob?.provider_response?.claim_token && claimedJob.provider_response.claim_token.length >= 32),
       `Token: ${claimedJob?.provider_response?.claim_token}`
     );
-
-    // Execute job through provider
-    const emailProvider = notificationManager.getProvider('email')!;
-    const deliveryRes = await notificationOutbox.executeJob(claimedJob, emailProvider);
-
     assert(
-      'Executing job through provider succeeds',
-      deliveryRes.success === true,
-      deliveryRes.error
+      'Claimed synthetic job preserves internal trusted isSynthetic flag',
+      claimedJob?.provider_response?.isSynthetic === true
     );
 
-    // Verify DB record after delivery
+    // Execute job with mock provider injected (synthetic job must NOT even invoke mockProvider.send)
+    mockEmailProvider.reset();
+    const deliveryRes = await testOutbox.executeJob(claimedJob, mockEmailProvider);
+
+    assert(
+      'Executing synthetic job succeeds in simulated isolation without invoking external provider.send()',
+      deliveryRes.success === true && deliveryRes.isTestMode === true && mockEmailProvider.sentPayloads.length === 0,
+      `success=${deliveryRes.success}, isTestMode=${deliveryRes.isTestMode}, sends=${mockEmailProvider.sentPayloads.length}, err=${deliveryRes.error}`
+    );
+
     const { data: deliveredLog } = await supabaseAdmin
       .from('notification_delivery_logs')
       .select('status, provider_response, delivered_at')
@@ -325,10 +359,10 @@ async function runNotificationOutboxTests() {
       .single();
 
     assert(
-      'Job status in DB updated to "simulated_test_mode" / "delivered" with outbox_state "delivered"',
-      (deliveredLog?.status === 'delivered' || deliveredLog?.status === 'simulated_test_mode') &&
-      deliveredLog?.provider_response?.outbox_state === 'delivered' &&
-      !!deliveredLog?.delivered_at
+      'Job status in DB updated strictly to "simulated_test_mode" with outbox_state "delivered"',
+      deliveredLog?.status === 'simulated_test_mode' &&
+        deliveredLog?.provider_response?.outbox_state === 'delivered' &&
+        !!deliveredLog?.delivered_at
     );
 
     // -------------------------------------------------------------------------
@@ -353,25 +387,27 @@ async function runNotificationOutboxTests() {
     createdNotificationIds.push(notifRaceId);
 
     const raceKey = NotificationOutbox.generateIdempotencyKey('initial_reminder', patientId, 'race_dose_p02', 'email');
-    const workerBg = new NotificationOutbox('worker_bg_instance');
-    const workerImm = new NotificationOutbox('worker_imm_instance');
+    const workerBg = new NotificationOutbox('worker_bg_instance', supabaseAdmin, { forbidLiveExternalProviders: true });
+    const workerImm = new NotificationOutbox('worker_imm_instance', supabaseAdmin, { forbidLiveExternalProviders: true });
 
-    const raceEnqueue = await workerImm.enqueue({
-      notificationId: notifRaceId,
-      channel: 'email',
-      recipientId: patientId,
-      patientId: patientId,
-      type: 'initial_reminder',
-      title: 'Claim Race Test',
-      message: 'Testing simultaneous claim between background worker and immediate dispatch',
-      severity: 'info',
-      recipientAddress: 'test_race@example.com',
-      idempotencyKey: raceKey,
-      maxAttempts: 3,
-    });
+    const raceEnqueue = await workerImm.enqueueSyntheticTest(
+      {
+        notificationId: notifRaceId,
+        channel: 'email',
+        recipientId: patientId,
+        patientId: patientId,
+        type: 'initial_reminder',
+        title: 'Claim Race Test',
+        message: 'Testing simultaneous claim between background worker and immediate dispatch',
+        severity: 'info',
+        recipientAddress: testEmail,
+        idempotencyKey: raceKey,
+        maxAttempts: 3,
+      },
+      testCap
+    );
     createdOutboxIds.push(raceEnqueue.outboxId);
 
-    // Concurrently trigger background worker claimBatch and immediate dispatch claimSingleJob
     console.log(`Racing workerBg.claimBatch vs workerImm.claimSingleJob for outboxId: ${raceEnqueue.outboxId}`);
     const [bgClaims, immClaim] = await Promise.all([
       workerBg.claimBatch(10),
@@ -390,20 +426,25 @@ async function runNotificationOutboxTests() {
       `bgWon=${bgWon}, immWon=${immWon}`
     );
 
+    mockEmailProvider.reset();
     if (immWon) {
-      console.log('Immediate-dispatch worker won claim race. Completing job...');
-      const res = await workerImm.executeJob(immClaimedRaceJob, emailProvider);
-      assert('Immediate worker execution succeeds', res.success === true);
+      const res = await workerImm.executeJob(immClaimedRaceJob, mockEmailProvider);
+      assert(
+        'Immediate worker execution succeeds in synthetic isolation (0 external sends)',
+        res.success === true && res.isTestMode === true && mockEmailProvider.sentPayloads.length === 0
+      );
     } else {
-      console.log('Background worker won claim race. Completing job...');
-      const res = await workerBg.executeJob(bgClaimedRaceJob, emailProvider);
-      assert('Background worker execution succeeds', res.success === true);
+      const res = await workerBg.executeJob(bgClaimedRaceJob, mockEmailProvider);
+      assert(
+        'Background worker execution succeeds in synthetic isolation (0 external sends)',
+        res.success === true && res.isTestMode === true && mockEmailProvider.sentPayloads.length === 0
+      );
     }
 
     // -------------------------------------------------------------------------
-    // 3. Bounded Exponential Backoff & Dead Letter State Machine
+    // 3. Bounded Exponential Backoff & Dead Letter State Machine (Mock Failing Provider)
     // -------------------------------------------------------------------------
-    console.log('\n--- 3. TESTING BOUNDED EXPONENTIAL BACKOFF & DEAD LETTER TRANSITION ---');
+    console.log('\n--- 3. TESTING BOUNDED EXPONENTIAL BACKOFF & DEAD LETTER WITH MOCK PROVIDER ---');
     const { data: notif2 } = await supabaseAdmin
       .from('notifications')
       .insert({
@@ -411,7 +452,7 @@ async function runNotificationOutboxTests() {
         patient_id: patientId,
         type: 'initial_reminder',
         title: 'Backoff Test',
-        message: 'Testing backoff and retries',
+        message: 'Testing backoff and retries against MockFailingProvider',
         severity: 'warning',
         status: 'queued',
       })
@@ -422,28 +463,27 @@ async function runNotificationOutboxTests() {
     createdNotificationIds.push(notifId2);
 
     const retryKey = NotificationOutbox.generateIdempotencyKey('initial_reminder', patientId, 'test_dose_backoff', 'email');
-    const retryEnqueue = await notificationOutbox.enqueue({
+    const retryEnqueue = await testOutbox.enqueue({
       notificationId: notifId2,
       channel: 'email',
       recipientId: patientId,
       patientId: patientId,
       type: 'initial_reminder',
       title: 'Backoff Test',
-      message: 'Testing backoff and retries',
+      message: 'Testing backoff and retries against MockFailingProvider',
       severity: 'warning',
-      recipientAddress: 'test_retry@example.com',
+      recipientAddress: testEmail,
       idempotencyKey: retryKey,
-      maxAttempts: 2, // 2 attempts before dead_letter
+      maxAttempts: 2,
     });
     createdOutboxIds.push(retryEnqueue.outboxId);
 
-    const retryClaims = await notificationOutbox.claimBatch(10);
+    const retryClaims = await testOutbox.claimBatch(10);
     const retryJob = retryClaims.find(j => j.id === retryEnqueue.outboxId);
 
-    // Attempt 1 with failing provider -> retry_scheduled
     const mockFailing = new MockFailingProvider();
     mockFailing.maxFails = 5;
-    const failRes1 = await notificationOutbox.executeJob(retryJob, mockFailing);
+    const failRes1 = await testOutbox.executeJob(retryJob, mockFailing);
 
     assert(
       'Transient failure on attempt 1 transitions to "retry_scheduled" with next_retry_at scheduled',
@@ -461,18 +501,16 @@ async function runNotificationOutboxTests() {
       Boolean(retryLog1?.provider_response?.outbox_state === 'retry_scheduled' && retryLog1?.attempts === 1)
     );
 
-    // Attempt 2 (exhausting max attempts = 2) -> dead_letter
-    // Re-claim the job with new claim token to simulate attempt 2
     retryLog1!.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
     await supabaseAdmin
       .from('notification_delivery_logs')
       .update({ provider_response: retryLog1!.provider_response })
       .eq('id', retryEnqueue.outboxId);
 
-    const reClaims = await notificationOutbox.claimBatch(10);
+    const reClaims = await testOutbox.claimBatch(10);
     const reJob = reClaims.find(j => j.id === retryEnqueue.outboxId);
 
-    const failRes2 = await notificationOutbox.executeJob(reJob, mockFailing);
+    const failRes2 = await testOutbox.executeJob(reJob, mockFailing);
 
     assert(
       'Exhausting maximum attempts transitions job to DEAD_LETTER state',
@@ -491,9 +529,9 @@ async function runNotificationOutboxTests() {
     );
 
     // -------------------------------------------------------------------------
-    // 4. Defect 3: Safe Crash Recovery & Distributed Fencing Tokens
+    // 4. Safe Crash Recovery & Distributed Fencing Tokens (Synthetic Survival)
     // -------------------------------------------------------------------------
-    console.log('\n--- 4. SAFE WORKER CRASH RECOVERY & DISTRIBUTED FENCING TOKENS ---');
+    console.log('\n--- 4. SAFE WORKER CRASH RECOVERY, FENCING TOKENS & SYNTHETIC SURVIVAL ---');
 
     const { data: notif3 } = await supabaseAdmin
       .from('notifications')
@@ -512,39 +550,39 @@ async function runNotificationOutboxTests() {
     const notifId3 = notif3!.id;
     createdNotificationIds.push(notifId3);
 
-    // Create two separate worker instances
-    const workerA = new NotificationOutbox('worker_alpha_instance');
-    const workerB = new NotificationOutbox('worker_bravo_instance');
+    const workerA = new NotificationOutbox('worker_alpha_instance', supabaseAdmin, { forbidLiveExternalProviders: true });
+    const workerB = new NotificationOutbox('worker_bravo_instance', supabaseAdmin, { forbidLiveExternalProviders: true });
 
     const fencingKey = NotificationOutbox.generateIdempotencyKey('follow_up_reminder', patientId, 'test_fencing_dose', 'email');
-    const fencingEnqueue = await workerA.enqueue({
-      notificationId: notifId3,
-      channel: 'email',
-      recipientId: patientId,
-      patientId: patientId,
-      type: 'follow_up_reminder',
-      title: 'Fencing Token Recovery Test',
-      message: 'Simulating slow worker A stall, recovery, and worker B takeover',
-      severity: 'warning',
-      recipientAddress: 'test_fencing@example.com',
-      idempotencyKey: fencingKey,
-      maxAttempts: 3,
-    });
+    const fencingEnqueue = await workerA.enqueueSyntheticTest(
+      {
+        notificationId: notifId3,
+        channel: 'email',
+        recipientId: patientId,
+        patientId: patientId,
+        type: 'follow_up_reminder',
+        title: 'Fencing Token Recovery Test',
+        message: 'Simulating slow worker A stall, recovery, and worker B takeover',
+        severity: 'warning',
+        recipientAddress: testEmail,
+        idempotencyKey: fencingKey,
+        maxAttempts: 3,
+      },
+      testCap
+    );
     createdOutboxIds.push(fencingEnqueue.outboxId);
 
-    // Step 4.1: Worker A claims the job
     const claimsA = await workerA.claimBatch(10);
     const jobA = claimsA.find(j => j.id === fencingEnqueue.outboxId);
 
     assert(
-      'Worker A successfully claims the job with claim token A',
+      'Worker A successfully claims the synthetic job with claim token A',
       Boolean(jobA && jobA.provider_response?.claim_token && jobA.provider_response?.worker_id === 'worker_alpha_instance')
     );
 
     const tokenA = jobA.provider_response.claim_token;
 
-    // Step 4.2: Worker A stalls. Simulate passage of stall timeout in database
-    const stalledTime = new Date(Date.now() - 300000).toISOString(); // 5 minutes ago
+    const stalledTime = new Date(Date.now() - 300000).toISOString();
     await supabaseAdmin
       .from('notification_delivery_logs')
       .update({
@@ -555,11 +593,9 @@ async function runNotificationOutboxTests() {
       })
       .eq('id', fencingEnqueue.outboxId);
 
-    // Step 4.3: Crash Recovery runs and reclaims the stalled job
-    console.log('Running crash recovery for stalled job...');
     const recoveredCount = await workerB.recoverCrashedJobs(120000);
     assert(
-      'Crash recovery identifies stalled job and recovers to "retry_scheduled"',
+      'Crash recovery identifies stalled synthetic job and recovers to "retry_scheduled"',
       recoveredCount >= 1,
       `Recovered count: ${recoveredCount}`
     );
@@ -571,45 +607,40 @@ async function runNotificationOutboxTests() {
       .single();
 
     assert(
-      'Recovered job metadata records incremented recovery_attempts >= 1 and last_recovery_worker',
+      'Recovered job retains trusted isSynthetic=true flag and increments recovery_attempts',
       Boolean(
         recoveredLog?.provider_response?.outbox_state === 'retry_scheduled' &&
-        recoveredLog?.provider_response?.recovery_attempts >= 1 &&
-        recoveredLog?.error_message?.includes('Recovered after worker stall')
+          recoveredLog?.provider_response?.recovery_attempts >= 1 &&
+          recoveredLog?.provider_response?.isSynthetic === true &&
+          recoveredLog?.error_message?.includes('Recovered after worker stall')
       )
     );
 
-    // Step 4.4: Worker B claims the recovered job with new claim token B
     const claimsB = await workerB.claimBatch(10);
     const jobB = claimsB.find(j => j.id === fencingEnqueue.outboxId);
 
     assert(
-      'Worker B claims recovered job with NEW claim token B and worker_id: worker_bravo_instance',
+      'Worker B claims recovered synthetic job with NEW claim token B',
       Boolean(
         jobB &&
-        jobB.provider_response?.claim_token &&
-        jobB.provider_response?.claim_token !== tokenA &&
-        jobB.provider_response?.worker_id === 'worker_bravo_instance'
+          jobB.provider_response?.claim_token &&
+          jobB.provider_response?.claim_token !== tokenA &&
+          jobB.provider_response?.worker_id === 'worker_bravo_instance'
       )
     );
 
-    // Step 4.5: Worker A finally finishes delayed work and attempts to complete with token A
-    console.log('Worker A attempting delayed completion with stale token A...');
-    const resA = await workerA.executeJob(jobA, emailProvider);
-
+    const resA = await workerA.executeJob(jobA, mockEmailProvider);
     assert(
       'Worker A completion is strictly REJECTED due to fencing token mismatch',
       resA.success === false && Boolean(resA.error?.includes('Fenced out')),
       `Result: ${JSON.stringify(resA)}`
     );
 
-    // Step 4.6: Worker B completes the job successfully with token B
-    console.log('Worker B completing job with valid token B...');
-    const resB = await workerB.executeJob(jobB, emailProvider);
-
+    mockEmailProvider.reset();
+    const resB = await workerB.executeJob(jobB, mockEmailProvider);
     assert(
-      'Worker B completion SUCCEEDS with valid claim token B',
-      resB.success === true,
+      'Worker B completes recovered job in simulated synthetic isolation (0 external sends)',
+      resB.success === true && resB.isTestMode === true && mockEmailProvider.sentPayloads.length === 0,
       resB.error
     );
 
@@ -620,19 +651,19 @@ async function runNotificationOutboxTests() {
       .single();
 
     assert(
-      'Final delivery log records outbox_state "delivered" belonging to Worker B',
-      finalFencedLog?.provider_response?.outbox_state === 'delivered' &&
-      finalFencedLog?.provider_response?.worker_id === 'worker_bravo_instance'
+      'Final delivery log records status "simulated_test_mode" belonging to Worker B',
+      finalFencedLog?.status === 'simulated_test_mode' &&
+        finalFencedLog?.provider_response?.outbox_state === 'delivered' &&
+        finalFencedLog?.provider_response?.worker_id === 'worker_bravo_instance'
     );
 
     // -------------------------------------------------------------------------
-    // 5. Defect 4: Accurate Simulated Notification Status
+    // 5. Accurate Simulated Notification Status
     // -------------------------------------------------------------------------
     console.log('\n--- 5. ACCURATE SIMULATED NOTIFICATION STATUS AUDIT ---');
-    // Ensure simulated test deliveries are NOT represented as live deliveries
     assert(
-      'Simulated delivery log records status "simulated_test_mode" (not marked as live delivered)',
-      finalFencedLog?.status === 'simulated_test_mode' || deliveredLog?.status === 'simulated_test_mode'
+      'Simulated delivery log records status "simulated_test_mode" (never marked as live delivered)',
+      finalFencedLog?.status === 'simulated_test_mode' && deliveredLog?.status === 'simulated_test_mode'
     );
 
     // -------------------------------------------------------------------------
@@ -640,55 +671,34 @@ async function runNotificationOutboxTests() {
     // -------------------------------------------------------------------------
     console.log('\n--- 6. TESTING QUIET HOURS EVALUATION (CROSS-MIDNIGHT & TIMEZONES) ---');
 
-    // Test 6.1: Cross-midnight quiet hours: 22:00 to 07:00 IST
-    const date2330 = new Date('2026-11-17T18:00:00.000Z'); // 18:00 UTC = 23:30 IST (UTC+5:30)
+    const date2330 = new Date('2026-11-17T18:00:00.000Z');
     const qhEval1 = evaluateQuietHours('22:00', '07:00', 'Asia/Kolkata', date2330);
-    assert(
-      'Cross-midnight quiet hours (22:00-07:00): 23:30 local IST is inQuietHours=true',
-      qhEval1.inQuietHours === true
-    );
+    assert('Cross-midnight quiet hours (22:00-07:00): 23:30 local IST is inQuietHours=true', qhEval1.inQuietHours === true);
     assert(
       'quietEndUtc is set to next day 07:00 IST (01:30 UTC)',
       qhEval1.quietEndUtc?.toISOString() === '2026-11-18T01:30:00.000Z',
       `Expected 2026-11-18T01:30:00.000Z, got ${qhEval1.quietEndUtc?.toISOString()}`
     );
 
-    // 05:15 morning local time
-    const date0515 = new Date('2026-11-17T23:45:00.000Z'); // 23:45 UTC Nov 17 = 05:15 IST Nov 18
+    const date0515 = new Date('2026-11-17T23:45:00.000Z');
     const qhEval2 = evaluateQuietHours('22:00', '07:00', 'Asia/Kolkata', date0515);
-    assert(
-      'Cross-midnight quiet hours (22:00-07:00): 05:15 local morning IST is inQuietHours=true',
-      qhEval2.inQuietHours === true
-    );
+    assert('Cross-midnight quiet hours (22:00-07:00): 05:15 local morning IST is inQuietHours=true', qhEval2.inQuietHours === true);
 
-    // 14:00 daytime
-    const date1400 = new Date('2026-11-18T08:30:00.000Z'); // 08:30 UTC = 14:00 IST
+    const date1400 = new Date('2026-11-18T08:30:00.000Z');
     const qhEval3 = evaluateQuietHours('22:00', '07:00', 'Asia/Kolkata', date1400);
-    assert(
-      'Cross-midnight quiet hours (22:00-07:00): 14:00 local daytime IST is inQuietHours=false',
-      qhEval3.inQuietHours === false
-    );
+    assert('Cross-midnight quiet hours (22:00-07:00): 14:00 local daytime IST is inQuietHours=false', qhEval3.inQuietHours === false);
 
-    // Test 6.2: Timezone boundary test (America/New_York vs Asia/Kolkata)
     const dateBoundary = new Date('2026-11-18T03:00:00.000Z');
     const nyEval = evaluateQuietHours('22:00', '07:00', 'America/New_York', dateBoundary);
     const kolkataEval = evaluateQuietHours('22:00', '07:00', 'Asia/Kolkata', dateBoundary);
-
-    assert(
-      'Timezone boundary: At 03:00 UTC, America/New_York (22:00 local) is INSIDE quiet hours',
-      nyEval.inQuietHours === true
-    );
-    assert(
-      'Timezone boundary: At 03:00 UTC, Asia/Kolkata (08:30 local) is OUTSIDE quiet hours',
-      kolkataEval.inQuietHours === false
-    );
+    assert('Timezone boundary: At 03:00 UTC, America/New_York is INSIDE quiet hours', nyEval.inQuietHours === true);
+    assert('Timezone boundary: At 03:00 UTC, Asia/Kolkata is OUTSIDE quiet hours', kolkataEval.inQuietHours === false);
 
     // -------------------------------------------------------------------------
-    // 7. Live Quiet Hours Dispatch & Critical Alert Bypass
+    // 7. Synthetic Quiet Hours Dispatch & Critical Alert Bypass (Isolated Manager)
     // -------------------------------------------------------------------------
-    console.log('\n--- 7. LIVE QUIET HOURS DISPATCH & CRITICAL ALERT BYPASS ---');
+    console.log('\n--- 7. ISOLATED QUIET HOURS DISPATCH & CRITICAL ALERT BYPASS ---');
 
-    // Configure test user preferences with active quiet hours spanning right now
     const now = new Date();
     const currentHours = now.getHours();
     const startH = (currentHours + 23) % 24;
@@ -696,54 +706,58 @@ async function runNotificationOutboxTests() {
     const qhStart = `${String(startH).padStart(2, '0')}:00`;
     const qhEnd = `${String(endH).padStart(2, '0')}:00`;
 
-    await supabaseAdmin
-      .from('notification_preferences')
-      .upsert({
-        user_id: patientId,
-        in_app_enabled: true,
-        email_enabled: true,
-        quiet_hours_start: qhStart,
-        quiet_hours_end: qhEnd,
-      });
-
-    // Test 7.1: Non-critical reminder during quiet hours
-    const nonCriticalRes = await notificationManager.notifyUser({
-      recipientId: patientId,
-      patientId: patientId,
-      type: 'initial_reminder',
-      title: 'Bedtime reminder',
-      message: 'Please take your scheduled pill',
-      severity: 'info',
+    await supabaseAdmin.from('notification_preferences').upsert({
+      user_id: patientId,
+      in_app_enabled: true,
+      email_enabled: true,
+      quiet_hours_start: qhStart,
+      quiet_hours_end: qhEnd,
     });
+
+    const nonCriticalRes = await testManager.notifySyntheticTest(
+      {
+        recipientId: patientId,
+        patientId: patientId,
+        type: 'initial_reminder',
+        title: 'Bedtime reminder',
+        message: 'Please take your scheduled pill',
+        severity: 'info',
+      },
+      testCap
+    );
     createdNotificationIds.push(nonCriticalRes.notificationId);
 
     const inAppResult = nonCriticalRes.results.find(r => r.channel === 'in_app');
     const emailResult = nonCriticalRes.results.find(r => r.channel === 'email');
 
-    assert(
-      'Non-critical alert during quiet hours: In-app notification delivered immediately',
-      inAppResult !== undefined && inAppResult.success === true
-    );
+    assert('Non-critical alert during quiet hours: In-app notification delivered immediately', Boolean(inAppResult?.success));
     assert(
       'Non-critical alert during quiet hours: External email is HELD in outbox until quiet hours expire',
       emailResult !== undefined && emailResult.providerResponse?.held === true && emailResult.providerResponse?.hold_reason === 'quiet_hours'
     );
 
-    // Test 7.2: Critical overdue escalation BYPASSES quiet hours
-    const criticalRes = await notificationManager.notifyUser({
-      recipientId: patientId,
-      patientId: patientId,
-      type: 'caretaker_overdue_alert',
-      title: 'CRITICAL OVERDUE ALERT',
-      message: 'Patient has missed medication grace period. Urgent follow-up required.',
-      severity: 'critical',
-    });
+    mockEmailProvider.reset();
+    const criticalRes = await testManager.notifySyntheticTest(
+      {
+        recipientId: patientId,
+        patientId: patientId,
+        type: 'caretaker_overdue_alert',
+        title: 'CRITICAL OVERDUE ALERT',
+        message: 'Patient has missed medication grace period. Urgent follow-up required.',
+        severity: 'critical',
+      },
+      testCap
+    );
     createdNotificationIds.push(criticalRes.notificationId);
 
     const criticalEmailResult = criticalRes.results.find(r => r.channel === 'email');
     assert(
-      'Critical alert (caretaker_overdue_alert / severity: critical) BYPASSES quiet hours and dispatches external channels immediately',
-      criticalEmailResult !== undefined && criticalEmailResult.providerResponse?.held === undefined && criticalEmailResult.success === true
+      'Critical alert BYPASSES quiet hours and executes synthetic isolation immediately (0 external sends)',
+      criticalEmailResult !== undefined &&
+        criticalEmailResult.providerResponse?.held === undefined &&
+        criticalEmailResult.success === true &&
+        criticalEmailResult.isTestMode === true &&
+        mockEmailProvider.sentPayloads.length === 0
     );
 
     // -------------------------------------------------------------------------
@@ -751,25 +765,33 @@ async function runNotificationOutboxTests() {
     // -------------------------------------------------------------------------
     console.log('\n--- 8. VERIFYING DOSE STATUS INTEGRITY ---');
 
-    await notificationManager.notifyUser({
-      recipientId: patientId,
-      patientId: patientId,
-      doseId: doseId,
-      type: 'initial_reminder',
-      title: 'Dose reminder',
-      message: 'Take your dose',
-      severity: 'info',
-    });
+    const dNotif1 = await testManager.notifySyntheticTest(
+      {
+        recipientId: patientId,
+        patientId: patientId,
+        doseId: doseId,
+        type: 'initial_reminder',
+        title: 'Dose reminder',
+        message: 'Take your dose',
+        severity: 'info',
+      },
+      testCap
+    );
+    createdNotificationIds.push(dNotif1.notificationId);
 
-    await notificationManager.notifyUser({
-      recipientId: patientId,
-      patientId: patientId,
-      doseId: doseId,
-      type: 'follow_up_reminder',
-      title: 'Follow-up dose reminder',
-      message: 'Did you take your dose?',
-      severity: 'warning',
-    });
+    const dNotif2 = await testManager.notifySyntheticTest(
+      {
+        recipientId: patientId,
+        patientId: patientId,
+        doseId: doseId,
+        type: 'follow_up_reminder',
+        title: 'Follow-up dose reminder',
+        message: 'Did you take your dose?',
+        severity: 'warning',
+      },
+      testCap
+    );
+    createdNotificationIds.push(dNotif2.notificationId);
 
     const { data: refreshedDose } = await supabaseAdmin
       .from('scheduled_doses')
@@ -788,89 +810,95 @@ async function runNotificationOutboxTests() {
     // -------------------------------------------------------------------------
     console.log('\n--- 9. MULTI-PATIENT NOTIFICATION ANALYTICS ISOLATION (P1-4) ---');
 
-    // Create authentic authenticated User Alpha
     const { data: userAlpha, error: alphaAuthErr } = await supabaseAdmin.auth.admin.createUser({
-      email: `alpha_${timestamp}@meditrack.test`,
+      email: `alpha_${timestamp}@synthetic.invalid`,
       password: 'Password@123',
       email_confirm: true,
       user_metadata: { full_name: 'Patient Alpha', role: 'patient' },
     });
     if (alphaAuthErr || !userAlpha?.user?.id) {
-      throw new Error(`Failed to provision Patient Alpha for analytics isolation test: ${alphaAuthErr?.message}`);
+      throw new Error(`Failed to provision Patient Alpha: ${alphaAuthErr?.message}`);
     }
-    const patientAlphaId = userAlpha.user.id;
+    patientAlphaId = userAlpha.user.id;
 
     await supabaseAdmin.from('profiles').insert({
       id: patientAlphaId,
-      email: `alpha_${timestamp}@meditrack.test`,
+      email: `alpha_${timestamp}@synthetic.invalid`,
       full_name: 'Patient Alpha',
       role: 'patient',
     });
 
-    // Create authentic authenticated User Beta
     const { data: userBeta, error: betaAuthErr } = await supabaseAdmin.auth.admin.createUser({
-      email: `beta_${timestamp}@meditrack.test`,
+      email: `beta_${timestamp}@synthetic.invalid`,
       password: 'Password@123',
       email_confirm: true,
       user_metadata: { full_name: 'Patient Beta', role: 'patient' },
     });
-
     if (betaAuthErr || !userBeta?.user?.id) {
-      throw new Error(`Failed to provision Patient Beta for analytics isolation test: ${betaAuthErr?.message}`);
+      throw new Error(`Failed to provision Patient Beta: ${betaAuthErr?.message}`);
     }
-    const patientBetaId = userBeta.user.id;
+    patientBetaId = userBeta.user.id;
 
     await supabaseAdmin.from('profiles').insert({
       id: patientBetaId,
-      email: `beta_${timestamp}@meditrack.test`,
+      email: `beta_${timestamp}@synthetic.invalid`,
       full_name: 'Patient Beta',
       role: 'patient',
     });
 
-    const { data: alphaNotif, error: alphaNotifErr } = await supabaseAdmin.from('notifications').insert({
-      recipient_id: patientAlphaId,
-      patient_id: patientAlphaId,
-      type: 'initial_reminder',
-      title: 'Alpha Reminder',
-      message: 'Alpha notification message',
-      status: 'delivered',
-    }).select('id').single();
+    const { data: alphaNotif, error: alphaNotifErr } = await supabaseAdmin
+      .from('notifications')
+      .insert({
+        recipient_id: patientAlphaId,
+        patient_id: patientAlphaId,
+        type: 'initial_reminder',
+        title: 'Alpha Reminder',
+        message: 'Alpha notification message',
+        status: 'delivered',
+      })
+      .select('id')
+      .single();
 
-    if (alphaNotifErr || !alphaNotif) {
-      throw new Error(`Failed to create Alpha notification: ${alphaNotifErr?.message}`);
-    }
+    if (alphaNotifErr || !alphaNotif) throw new Error(`Failed to create Alpha notification: ${alphaNotifErr?.message}`);
+    createdNotificationIds.push(alphaNotif.id);
 
-    const { data: betaNotif1, error: betaNotif1Err } = await supabaseAdmin.from('notifications').insert({
-      recipient_id: patientBetaId,
-      patient_id: patientBetaId,
-      type: 'initial_reminder',
-      title: 'Beta Reminder 1',
-      message: 'Beta notification message 1',
-      status: 'delivered',
-    }).select('id').single();
+    const { data: betaNotif1, error: betaNotif1Err } = await supabaseAdmin
+      .from('notifications')
+      .insert({
+        recipient_id: patientBetaId,
+        patient_id: patientBetaId,
+        type: 'initial_reminder',
+        title: 'Beta Reminder 1',
+        message: 'Beta notification message 1',
+        status: 'delivered',
+      })
+      .select('id')
+      .single();
 
-    if (betaNotif1Err || !betaNotif1) {
-      throw new Error(`Failed to create Beta notification 1: ${betaNotif1Err?.message}`);
-    }
+    if (betaNotif1Err || !betaNotif1) throw new Error(`Failed to create Beta notification 1: ${betaNotif1Err?.message}`);
+    createdNotificationIds.push(betaNotif1.id);
 
-    const { data: betaNotif2, error: betaNotif2Err } = await supabaseAdmin.from('notifications').insert({
-      recipient_id: patientBetaId,
-      patient_id: patientBetaId,
-      type: 'follow_up_reminder',
-      title: 'Beta Reminder 2',
-      message: 'Beta notification message 2',
-      status: 'sent',
-    }).select('id').single();
+    const { data: betaNotif2, error: betaNotif2Err } = await supabaseAdmin
+      .from('notifications')
+      .insert({
+        recipient_id: patientBetaId,
+        patient_id: patientBetaId,
+        type: 'follow_up_reminder',
+        title: 'Beta Reminder 2',
+        message: 'Beta notification message 2',
+        status: 'sent',
+      })
+      .select('id')
+      .single();
 
-    if (betaNotif2Err || !betaNotif2) {
-      throw new Error(`Failed to create Beta notification 2: ${betaNotif2Err?.message}`);
-    }
+    if (betaNotif2Err || !betaNotif2) throw new Error(`Failed to create Beta notification 2: ${betaNotif2Err?.message}`);
+    createdNotificationIds.push(betaNotif2.id);
 
     const { error: logsInsertErr } = await supabaseAdmin.from('notification_delivery_logs').insert([
       {
         notification_id: alphaNotif.id,
         channel: 'email',
-        recipient_address: 'alpha@meditrack.test',
+        recipient_address: `alpha_${timestamp}@synthetic.invalid`,
         status: 'delivered',
         attempts: 1,
         idempotency_key: `alpha:analytics:${timestamp}`,
@@ -878,7 +906,7 @@ async function runNotificationOutboxTests() {
       {
         notification_id: betaNotif1.id,
         channel: 'sms',
-        recipient_address: '+15551234',
+        recipient_address: '+15550100',
         status: 'delivered',
         attempts: 1,
         idempotency_key: `beta:analytics:1:${timestamp}`,
@@ -886,97 +914,85 @@ async function runNotificationOutboxTests() {
       {
         notification_id: betaNotif2.id,
         channel: 'email',
-        recipient_address: 'beta@meditrack.test',
+        recipient_address: `beta_${timestamp}@synthetic.invalid`,
         status: 'simulated_test_mode',
         attempts: 1,
         idempotency_key: `beta:analytics:2:${timestamp}`,
       },
     ]);
+    if (logsInsertErr) throw new Error(`Failed to insert delivery logs for analytics test: ${logsInsertErr.message}`);
 
-    if (logsInsertErr) {
-      throw new Error(`Failed to insert delivery logs for analytics test: ${logsInsertErr.message}`);
-    }
-
-    // Query analytics for Alpha
     const alphaAnalytics = await analyticsService.getDeliveryAnalytics(patientAlphaId);
     assert(
-      'Patient Alpha delivery analytics strictly returns Alpha delivery only (totalDeliveries = 1, live = 1, simulated = 0)',
+      'Patient Alpha delivery analytics strictly returns Alpha delivery only',
       alphaAnalytics.totalDeliveries === 1 &&
-      alphaAnalytics.totalDeliberations === 1 &&
-      alphaAnalytics.liveDeliveries === 1 &&
-      alphaAnalytics.simulatedDeliveries === 0,
+        alphaAnalytics.totalDeliberations === 1 &&
+        alphaAnalytics.liveDeliveries === 1 &&
+        alphaAnalytics.simulatedDeliveries === 0,
       `Alpha analytics: ${JSON.stringify(alphaAnalytics)}`
     );
 
-    // Query analytics for Beta
     const betaAnalytics = await analyticsService.getDeliveryAnalytics(patientBetaId);
     assert(
-      'Patient Beta delivery analytics strictly returns Beta deliveries only (totalDeliveries = 2, live = 1, simulated = 1)',
+      'Patient Beta delivery analytics strictly returns Beta deliveries only',
       betaAnalytics.totalDeliveries === 2 &&
-      betaAnalytics.totalDeliberations === 2 &&
-      betaAnalytics.liveDeliveries === 1 &&
-      betaAnalytics.simulatedDeliveries === 1,
+        betaAnalytics.totalDeliberations === 2 &&
+        betaAnalytics.liveDeliveries === 1 &&
+        betaAnalytics.simulatedDeliveries === 1,
       `Beta analytics: ${JSON.stringify(betaAnalytics)}`
     );
 
-    // Query analytics for non-existent patient
     const nonExistentPatientAnalytics = await analyticsService.getDeliveryAnalytics(crypto.randomUUID());
     assert(
       'Non-existent patient returns exactly 0 deliveries in scoped analytics',
-      nonExistentPatientAnalytics.totalDeliveries === 0 &&
-      nonExistentPatientAnalytics.totalDeliberations === 0 &&
-      nonExistentPatientAnalytics.liveDeliveries === 0,
+      nonExistentPatientAnalytics.totalDeliveries === 0 && nonExistentPatientAnalytics.liveDeliveries === 0,
       `Non-existent analytics: ${JSON.stringify(nonExistentPatientAnalytics)}`
     );
-
-    // Cleanup Alpha and Beta
-    await supabaseAdmin.from('notification_delivery_logs').delete().in('notification_id', [alphaNotif.id, betaNotif1.id, betaNotif2.id]);
-    await supabaseAdmin.from('notifications').delete().in('id', [alphaNotif.id, betaNotif1.id, betaNotif2.id]);
-    await supabaseAdmin.from('profiles').delete().in('id', [patientAlphaId, patientBetaId]);
-    await supabaseAdmin.auth.admin.deleteUser(patientAlphaId);
-    await supabaseAdmin.auth.admin.deleteUser(patientBetaId);
-
+  } catch (err: any) {
+    fatalError = err?.message || String(err);
+    console.error(`\n❌ [OUTBOX SUITE ERROR] Live database execution aborted: ${fatalError}`);
+    failed++;
   } finally {
     // -------------------------------------------------------------------------
-    // CLEANUP: Deterministically Remove All Isolated Test Fixtures
+    // CLEANUP: Verify Tripwire & Remove All Isolated Synthetic Test Fixtures
     // -------------------------------------------------------------------------
+    const tripwireViolations = deactivateRealProviderTripwire();
+    assert(
+      'Real external provider tripwire recorded ZERO invocations during outbox test suite',
+      tripwireViolations.length === 0,
+      JSON.stringify(tripwireViolations)
+    );
+
     console.log('\n--- CLEANUP: REMOVING ISOLATED SYNTHETIC TEST FIXTURES ---');
-    if (patientId) {
-      if (createdNotificationIds.length > 0) {
-        await supabaseAdmin
-          .from('notification_delivery_logs')
-          .delete()
-          .in('notification_id', createdNotificationIds);
+    const userIds = [patientId, patientAlphaId, patientBetaId].filter(Boolean);
+    if (userIds.length > 0 || createdNotificationIds.length > 0) {
+      const cleanupRes = await cleanupSyntheticTestResources({
+        client: supabaseAdmin,
+        userIds,
+        notificationIds: createdNotificationIds,
+        deliveryLogIds: createdOutboxIds,
+      });
 
-        await supabaseAdmin
-          .from('notifications')
-          .delete()
-          .in('id', createdNotificationIds);
+      if (!cleanupRes.success) {
+        console.error(`\n🚨 [CLEANUP FAILURE] Outbox test fixture cleanup failed:\n${cleanupRes.errors.join('\n')}\n`);
+        assert('Deterministic cleanup completed with zero errors', false, cleanupRes.errors.join('; '));
+      } else {
+        assert(
+          `Deterministic cleanup completed across all resources (${cleanupRes.cleanedOperations} operations)`,
+          true
+        );
       }
-
-      await supabaseAdmin.from('notification_preferences').delete().eq('user_id', patientId);
-      await supabaseAdmin.from('scheduled_doses').delete().eq('patient_id', patientId);
-      await supabaseAdmin.from('medication_schedules').delete().eq('patient_id', patientId);
-      await supabaseAdmin.from('medicine_inventory').delete().eq('patient_id', patientId);
-      await supabaseAdmin.from('medicines').delete().eq('patient_id', patientId);
-      await supabaseAdmin.from('profiles').delete().eq('id', patientId);
-      await supabaseAdmin.auth.admin.deleteUser(patientId);
-      console.log(`Cleaned up all fixtures for synthetic patient: ${patientId}\n`);
     }
   }
 
-  // -------------------------------------------------------------------------
-  // SUMMARY
-  // -------------------------------------------------------------------------
   console.log('========================================================================');
   console.log(' NOTIFICATION OUTBOX, IDEMPOTENCY & FENCING AUDIT SUMMARY');
   console.log('========================================================================');
   console.log(`Tests Passed: ${passed}`);
   console.log(`Tests Failed: ${failed}`);
-  console.log(`Success Rate: ${Math.round((passed / (passed + failed)) * 100)}%`);
   console.log('========================================================================\n');
 
-  if (failed > 0) {
+  if (failed > 0 || passed === 0) {
     process.exit(1);
   }
 }

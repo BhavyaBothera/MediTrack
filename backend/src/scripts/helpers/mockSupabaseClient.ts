@@ -1,0 +1,254 @@
+import crypto from 'crypto';
+
+export interface MockStoreData {
+  logs?: any[];
+  notifications?: any[];
+  profiles?: any[];
+  preferences?: any[];
+  medicines?: any[];
+  medication_schedules?: any[];
+  scheduled_doses?: any[];
+  medicine_inventory?: any[];
+  inventory_transactions?: any[];
+  medication_logs?: any[];
+  patient_caretaker_relationships?: any[];
+  caretaker_permissions?: any[];
+  audit_logs?: any[];
+}
+
+/**
+ * In-memory Supabase PostgREST-compatible mock client for local unit and isolation tests.
+ */
+export function createMockSupabaseClient(initialData?: MockStoreData) {
+  const store: Record<string, any[]> = {
+    notification_delivery_logs: [...(initialData?.logs || [])],
+    notifications: [...(initialData?.notifications || [])],
+    profiles: [...(initialData?.profiles || [])],
+    notification_preferences: [...(initialData?.preferences || [])],
+    medicines: [...(initialData?.medicines || [])],
+    medication_schedules: [...(initialData?.medication_schedules || [])],
+    scheduled_doses: [...(initialData?.scheduled_doses || [])],
+    medicine_inventory: [...(initialData?.medicine_inventory || [])],
+    inventory_transactions: [...(initialData?.inventory_transactions || [])],
+    medication_logs: [...(initialData?.medication_logs || [])],
+    patient_caretaker_relationships: [...(initialData?.patient_caretaker_relationships || [])],
+    caretaker_permissions: [...(initialData?.caretaker_permissions || [])],
+    audit_logs: [...(initialData?.audit_logs || [])],
+  };
+
+  function enrichJoinedRow(tableName: string, row: any): any {
+    const copy = { ...row };
+    if (tableName === 'scheduled_doses') {
+      if (!copy.medicines && copy.medicine_id) {
+        copy.medicines = store.medicines.find(m => m.id === copy.medicine_id) || null;
+      }
+      if (!copy.patient && copy.patient_id) {
+        copy.patient = store.profiles.find(p => p.id === copy.patient_id) || null;
+      }
+    } else if (tableName === 'patient_caretaker_relationships') {
+      if (!copy.caretaker_permissions) {
+        copy.caretaker_permissions = store.caretaker_permissions.filter(p => p.relationship_id === copy.id);
+      }
+    } else if (tableName === 'medication_schedules') {
+      if (!copy.medicines && copy.medicine_id) {
+        copy.medicines = store.medicines.find(m => m.id === copy.medicine_id) || null;
+      }
+    } else if (tableName === 'notification_delivery_logs') {
+      if (!copy.notification && copy.notification_id) {
+        copy.notification = store.notifications.find(n => n.id === copy.notification_id) || null;
+      }
+    } else if (tableName === 'notifications') {
+      if (!copy.delivery_logs) {
+        copy.delivery_logs = store.notification_delivery_logs.filter(l => l.notification_id === copy.id);
+      }
+    }
+    return copy;
+  }
+
+  function createTableQuery(tableName: string) {
+    if (!store[tableName]) store[tableName] = [];
+    const filters: Array<(row: any) => boolean> = [];
+    let updateData: any = null;
+    let insertData: any = null;
+    let upsertData: any = null;
+    let isDelete = false;
+    let isHeadCount = false;
+    let limitCount: number | null = null;
+    const orderCols: Array<{ col: string; ascending: boolean }> = [];
+
+    const builder: any = {
+      select: (_fields?: string, opts?: { count?: string; head?: boolean }) => {
+        if (opts?.head) isHeadCount = true;
+        return builder;
+      },
+      eq: (column: string, value: any) => {
+        filters.push(row => {
+          if (column.includes('.')) {
+            const [rel, field] = column.split('.');
+            const enriched = enrichJoinedRow(tableName, row);
+            return enriched[rel]?.[field] === value;
+          }
+          return row[column] === value;
+        });
+        return builder;
+      },
+      neq: (column: string, value: any) => {
+        filters.push(row => row[column] !== value);
+        return builder;
+      },
+      in: (column: string, values: any[]) => {
+        filters.push(row => values.includes(row[column]));
+        return builder;
+      },
+      lte: (column: string, value: any) => {
+        filters.push(row => row[column] <= value);
+        return builder;
+      },
+      gte: (column: string, value: any) => {
+        filters.push(row => row[column] >= value);
+        return builder;
+      },
+      contains: (column: string, jsonSubset: Record<string, any>) => {
+        filters.push(row => {
+          const val = row[column];
+          if (!val || typeof val !== 'object') return false;
+          return Object.keys(jsonSubset).every(k => val[k] === jsonSubset[k]);
+        });
+        return builder;
+      },
+      order: (column: string, opts?: { ascending?: boolean }) => {
+        orderCols.push({ col: column, ascending: opts?.ascending !== false });
+        return builder;
+      },
+      limit: (n: number) => {
+        limitCount = n;
+        return builder;
+      },
+      insert: (payload: any) => {
+        insertData = payload;
+        return builder;
+      },
+      upsert: (payload: any) => {
+        upsertData = payload;
+        return builder;
+      },
+      update: (payload: any) => {
+        updateData = payload;
+        return builder;
+      },
+      delete: () => {
+        isDelete = true;
+        return builder;
+      },
+      single: async () => {
+        const res = await builder.execute();
+        if (res.error) return { data: null, error: res.error };
+        const item = res.data && res.data.length > 0 ? res.data[0] : null;
+        if (!item) return { data: null, error: { message: 'Row not found', code: 'PGRST116' } };
+        return { data: item, error: null };
+      },
+      maybeSingle: async () => {
+        const res = await builder.execute();
+        if (res.error) return { data: null, error: res.error };
+        const item = res.data && res.data.length > 0 ? res.data[0] : null;
+        return { data: item, error: null };
+      },
+      execute: async () => {
+        const table = store[tableName];
+        if (insertData) {
+          const rows = Array.isArray(insertData) ? insertData : [insertData];
+          const inserted: any[] = [];
+          for (const r of rows) {
+            // Enforce unique constraints modeled in unit tests
+            if (tableName === 'notification_delivery_logs' && r.idempotency_key) {
+              const dup = table.find(existing => existing.idempotency_key === r.idempotency_key);
+              if (dup) {
+                return {
+                  data: null,
+                  error: { code: '23505', message: 'duplicate key value violates unique constraint "notification_delivery_logs_idempotency_key"' },
+                };
+              }
+            }
+            if (tableName === 'scheduled_doses' && r.schedule_id && r.scheduled_date) {
+              const dup = table.find(existing => existing.schedule_id === r.schedule_id && existing.scheduled_date === r.scheduled_date);
+              if (dup) {
+                return {
+                  data: null,
+                  error: { code: '23505', message: 'duplicate key value violates unique constraint "scheduled_doses_schedule_id_scheduled_date"' },
+                };
+              }
+            }
+            const newRow = { id: r.id || crypto.randomUUID(), created_at: r.created_at || new Date().toISOString(), ...r };
+            table.push(newRow);
+            inserted.push(enrichJoinedRow(tableName, newRow));
+          }
+          return { data: inserted, error: null };
+        }
+        if (upsertData) {
+          const rows = Array.isArray(upsertData) ? upsertData : [upsertData];
+          const upserted: any[] = [];
+          for (const r of rows) {
+            const idx = r.user_id
+              ? table.findIndex(existing => existing.user_id === r.user_id)
+              : table.findIndex(existing => existing.id && existing.id === r.id);
+            if (idx >= 0) {
+              table[idx] = { ...table[idx], ...r };
+              upserted.push(table[idx]);
+            } else {
+              const newRow = { id: r.id || crypto.randomUUID(), ...r };
+              table.push(newRow);
+              upserted.push(newRow);
+            }
+          }
+          return { data: upserted, error: null };
+        }
+        if (isDelete) {
+          const toKeep = table.filter(r => !filters.every(f => f(r)));
+          const deleted = table.filter(r => filters.every(f => f(r)));
+          store[tableName] = toKeep;
+          return { data: deleted, error: null };
+        }
+        if (updateData) {
+          const updated: any[] = [];
+          for (let i = 0; i < table.length; i++) {
+            if (filters.every(f => f(table[i]))) {
+              table[i] = { ...table[i], ...updateData };
+              updated.push(enrichJoinedRow(tableName, table[i]));
+            }
+          }
+          return { data: updated, error: null };
+        }
+
+        let matching = table.filter(r => filters.every(f => f(r))).map(r => enrichJoinedRow(tableName, r));
+        for (const ord of orderCols) {
+          matching.sort((a, b) => {
+            if (a[ord.col] < b[ord.col]) return ord.ascending ? -1 : 1;
+            if (a[ord.col] > b[ord.col]) return ord.ascending ? 1 : -1;
+            return 0;
+          });
+        }
+        const totalCount = matching.length;
+        if (limitCount !== null) {
+          matching = matching.slice(0, limitCount);
+        }
+        if (isHeadCount) {
+          return { data: null, count: totalCount, error: null };
+        }
+        return { data: matching, count: totalCount, error: null };
+      },
+      then: (resolve: any, reject: any) => builder.execute().then(resolve, reject),
+    };
+
+    return builder;
+  }
+
+  return {
+    from: (tableName: string) => createTableQuery(tableName),
+    auth: {
+      admin: {
+        deleteUser: async (_id: string) => ({ error: null }),
+      },
+    },
+    _store: store,
+  };
+}

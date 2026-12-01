@@ -21,6 +21,7 @@ export interface DeliveryResult {
 
 export interface NotificationProvider {
   channelName: 'in_app' | 'email' | 'whatsapp' | 'sms' | 'push';
+  readonly isMockOrSandbox?: boolean;
   isConfigured(): boolean;
   send(payload: NotificationPayload): Promise<DeliveryResult>;
 }

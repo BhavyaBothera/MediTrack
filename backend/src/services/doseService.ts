@@ -1,10 +1,34 @@
 import { supabaseAdmin } from '../config/supabase';
-import { inventoryService } from './inventoryService';
-import { scheduleService } from './scheduleService';
-import { notificationManager } from '../notifications/notificationManager';
+import { inventoryService, InventoryService } from './inventoryService';
+import { scheduleService, ScheduleService } from './scheduleService';
+import { notificationManager, NotificationManager } from '../notifications/notificationManager';
+import {
+  TrustedSyntheticTestCapability,
+  isValidTrustedSyntheticCapability,
+} from '../notifications/syntheticTestBoundary';
 import { ScheduledDose } from '../types';
 
 export class DoseService {
+  private client: any;
+  private invService: InventoryService;
+  private schedService: ScheduleService;
+  private notifier: NotificationManager;
+  private syntheticCapability?: TrustedSyntheticTestCapability;
+
+  constructor(deps?: {
+    client?: any;
+    inventoryService?: InventoryService;
+    scheduleService?: ScheduleService;
+    notificationManager?: NotificationManager;
+    syntheticCapability?: TrustedSyntheticTestCapability;
+  }) {
+    this.client = deps?.client || supabaseAdmin;
+    this.invService = deps?.inventoryService || inventoryService;
+    this.schedService = deps?.scheduleService || scheduleService;
+    this.notifier = deps?.notificationManager || notificationManager;
+    this.syntheticCapability = deps?.syntheticCapability;
+  }
+
   /**
    * Retrieves today's scheduled doses for a patient.
    * Automatically ensures doses are generated for today if not already present.
@@ -13,9 +37,9 @@ export class DoseService {
     const targetDate = targetDateStr || new Date().toISOString().split('T')[0];
 
     // Ensure doses for today exist
-    await scheduleService.generateDailyDoses(patientId, targetDate);
+    await this.schedService.generateDailyDoses(patientId, targetDate);
 
-    const { data: doses, error } = await supabaseAdmin
+    const { data: doses, error } = await this.client
       .from('scheduled_doses')
       .select(`
         *,
@@ -47,9 +71,9 @@ export class DoseService {
       throw error;
     }
 
-    return (doses || []).map(d => ({
+    return (doses || []).map((d: any) => ({
       ...d,
-      medicine: (d as any).medicines,
+      medicine: d.medicines,
     }));
   }
 
@@ -64,7 +88,7 @@ export class DoseService {
    */
   async markAsTaken(doseId: string, performedBy: string, notes?: string): Promise<ScheduledDose> {
     // 1. Fetch current dose
-    const { data: dose, error: fetchErr } = await supabaseAdmin
+    const { data: dose, error: fetchErr } = await this.client
       .from('scheduled_doses')
       .select('*, medicines (name)')
       .eq('id', doseId)
@@ -83,7 +107,7 @@ export class DoseService {
     const now = new Date().toISOString();
 
     // 2. Atomic state transition: only transition if status is NOT already 'taken'
-    const { data: updatedDose, error: updateErr } = await supabaseAdmin
+    const { data: updatedDose, error: updateErr } = await this.client
       .from('scheduled_doses')
       .update({
         status: 'taken',
@@ -102,7 +126,7 @@ export class DoseService {
 
     if (!updatedDose) {
       console.log(`[DoseService] Concurrent request: Dose ${doseId} was already transitioned to taken by competing thread.`);
-      const { data: currentDose } = await supabaseAdmin
+      const { data: currentDose } = await this.client
         .from('scheduled_doses')
         .select('*, medicines (*)')
         .eq('id', doseId)
@@ -111,7 +135,7 @@ export class DoseService {
     }
 
     // 3. Log event in medication_logs
-    await supabaseAdmin.from('medication_logs').insert({
+    await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -123,7 +147,7 @@ export class DoseService {
     });
 
     // 4. Deduct inventory safely (idempotent)
-    await inventoryService.deductStockForDose(updatedDose, performedBy);
+    await this.invService.deductStockForDose(updatedDose, performedBy);
 
     // 5. If an overdue alert was already sent to caretakers, send follow-up confirmation update
     if (dose.caretaker_alert_sent && !dose.late_confirmation_notified) {
@@ -144,7 +168,7 @@ export class DoseService {
       throw new Error('A reason is required to skip a scheduled dose');
     }
 
-    const { data: dose, error: fetchErr } = await supabaseAdmin
+    const { data: dose, error: fetchErr } = await this.client
       .from('scheduled_doses')
       .select('*')
       .eq('id', doseId)
@@ -156,7 +180,7 @@ export class DoseService {
 
     const previousStatus = dose.status;
 
-    const { data: updatedDose, error: updateErr } = await supabaseAdmin
+    const { data: updatedDose, error: updateErr } = await this.client
       .from('scheduled_doses')
       .update({
         status: 'skipped',
@@ -171,7 +195,7 @@ export class DoseService {
       throw new Error(`Failed to skip dose: ${updateErr?.message}`);
     }
 
-    await supabaseAdmin.from('medication_logs').insert({
+    await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -192,7 +216,7 @@ export class DoseService {
    * Correct dose status (authorized correction with reason and audit log).
    */
   async correctDose(doseId: string, performedBy: string, newStatus: 'pending' | 'taken' | 'skipped' | 'missed', reason: string): Promise<ScheduledDose> {
-    const { data: dose } = await supabaseAdmin
+    const { data: dose } = await this.client
       .from('scheduled_doses')
       .select('*')
       .eq('id', doseId)
@@ -201,7 +225,7 @@ export class DoseService {
     if (!dose) throw new Error('Dose not found');
 
     const prevStatus = dose.status;
-    const { data: updated, error } = await supabaseAdmin
+    const { data: updated, error } = await this.client
       .from('scheduled_doses')
       .update({
         status: newStatus,
@@ -215,7 +239,7 @@ export class DoseService {
     if (error || !updated) throw new Error('Failed to correct dose status');
 
     // Audit log
-    await supabaseAdmin.from('medication_logs').insert({
+    await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -239,7 +263,7 @@ export class DoseService {
     const medName = dose.medicines?.name || 'Medicine';
     const message = `UPDATE: Scheduled medicine "${medName}" (scheduled for ${dose.scheduled_time}) has now been confirmed as TAKEN.`;
 
-    const { data: caretakers } = await supabaseAdmin
+    const { data: caretakers } = await this.client
       .from('patient_caretaker_relationships')
       .select(`
         caretaker_id,
@@ -258,17 +282,23 @@ export class DoseService {
         notifiedCaretakers.add(c.caretaker_id);
         const rawPerms = (c as any).caretaker_permissions;
         const perms = Array.isArray(rawPerms) ? rawPerms[0] : rawPerms;
-        await notificationManager.notifyUser({
+        const payload = {
           recipientId: c.caretaker_id,
           patientId: dose.patient_id,
           doseId: dose.id,
           medicineId: dose.medicine_id,
-          type: 'caretaker_late_confirmation',
+          type: 'caretaker_late_confirmation' as const,
           title: `Medication Confirmed: ${medName}`,
           message,
-          severity: 'info',
+          severity: 'info' as const,
           channelsOverride: perms?.notification_channels,
-        });
+        };
+
+        if (this.syntheticCapability && isValidTrustedSyntheticCapability(this.syntheticCapability)) {
+          await this.notifier.notifySyntheticTest(payload, this.syntheticCapability);
+        } else {
+          await this.notifier.notifyUser(payload);
+        }
       }
     }
   }

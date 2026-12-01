@@ -3,6 +3,10 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { doseService } from '../services/doseService';
 import { authorizePatientAccess } from '../middleware/rbac';
 import { supabaseAdmin } from '../config/supabase';
+import {
+  assertNoSyntheticControlFields,
+  UntrustedSyntheticControlError,
+} from '../notifications/syntheticTestBoundary';
 
 export class DoseController {
   /**
@@ -45,6 +49,8 @@ export class DoseController {
    */
   async markAsTaken(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'dose confirmation body', { forbidMetadataObject: true });
+
       const { id } = req.params;
       const { notes } = req.body;
 
@@ -66,7 +72,8 @@ export class DoseController {
       const updated = await doseService.markAsTaken(id, req.user!.id, notes);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 
@@ -75,6 +82,8 @@ export class DoseController {
    */
   async skipDose(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'dose skip body', { forbidMetadataObject: true });
+
       const { id } = req.params;
       const { reason } = req.body;
 
@@ -100,7 +109,8 @@ export class DoseController {
       const updated = await doseService.skipDose(id, req.user!.id, reason);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 
@@ -109,6 +119,8 @@ export class DoseController {
    */
   async correctDose(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
+      assertNoSyntheticControlFields(req.body, 'dose correction body', { forbidMetadataObject: true });
+
       const { id } = req.params;
       const { newStatus, reason } = req.body;
 
@@ -134,7 +146,8 @@ export class DoseController {
       const updated = await doseService.correctDose(id, req.user!.id, newStatus, reason);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 

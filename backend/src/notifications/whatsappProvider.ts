@@ -1,33 +1,36 @@
 import https from 'https';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from './provider.interface';
 import { env } from '../config/env';
+import { recordLiveExternalProviderAttempt } from './syntheticTestBoundary';
 
 export class WhatsAppProvider implements NotificationProvider {
   channelName = 'whatsapp' as const;
+  readonly isMockOrSandbox = false;
 
   isConfigured(): boolean {
     return Boolean(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID);
   }
 
   async send(payload: NotificationPayload): Promise<DeliveryResult> {
+    recordLiveExternalProviderAttempt(this.channelName, payload.recipientAddress);
+
     const recipient = payload.recipientAddress;
     if (!recipient) {
       return {
         channel: 'whatsapp',
         success: false,
-        isTestMode: !this.isConfigured(),
+        isTestMode: false,
         error: 'No recipient phone number provided',
       };
     }
 
     if (!this.isConfigured()) {
-      console.log(`[WhatsAppProvider - TEST MODE] To: ${recipient} | Message: ${payload.title} - ${payload.message}`);
       return {
         channel: 'whatsapp',
-        success: true,
-        isTestMode: true,
+        success: false,
+        isTestMode: false,
         recipientAddress: recipient,
-        providerResponse: { mode: 'test_simulation', preview: payload.message },
+        error: 'WhatsApp provider is not configured (missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID)',
       };
     }
 
