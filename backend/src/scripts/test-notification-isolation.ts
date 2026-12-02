@@ -19,6 +19,7 @@ import {
   createSafeMockExternalProvider,
   createTrustedSyntheticCapability,
   deactivateRealProviderTripwire,
+  verifyTrustedSyntheticOutboxMetadata,
 } from '../notifications/syntheticTestBoundary';
 import { MedicationScheduler } from '../schedulers/medicationScheduler';
 import { DoseService } from '../services/doseService';
@@ -240,19 +241,31 @@ async function runNotificationIsolationAudit() {
       const outboxScriptSrc = stripComments(
         fs.readFileSync(path.resolve(__dirname, 'test-notification-outbox.ts'), 'utf-8')
       );
+      const outboxOfflineScriptSrc = stripComments(
+        fs.readFileSync(path.resolve(__dirname, 'test-outbox-offline.ts'), 'utf-8')
+      );
       const schedScriptSrc = stripComments(
         fs.readFileSync(path.resolve(__dirname, 'test-scheduler.ts'), 'utf-8')
       );
+      const schedOfflineScriptSrc = stripComments(
+        fs.readFileSync(path.resolve(__dirname, 'test-scheduler-offline.ts'), 'utf-8')
+      );
       const usesDangerousDemoQuery =
         schedScriptSrc.includes('meditrack.local') ||
-        outboxScriptSrc.includes('meditrack.local');
+        outboxScriptSrc.includes('meditrack.local') ||
+        outboxOfflineScriptSrc.includes('meditrack.local') ||
+        schedOfflineScriptSrc.includes('meditrack.local');
       const usesUnisolatedManagerInOutbox =
         outboxScriptSrc.includes('notificationManager.notifyUser(') ||
-        outboxScriptSrc.includes("notificationManager.getProvider('email')");
-      const usesGlobalSchedulerInTest = schedScriptSrc.includes('medicationScheduler.processMedicationChecks');
+        outboxScriptSrc.includes("notificationManager.getProvider('email')") ||
+        outboxOfflineScriptSrc.includes('notificationManager.notifyUser(') ||
+        outboxOfflineScriptSrc.includes("notificationManager.getProvider('email')");
+      const usesGlobalSchedulerInTest =
+        schedScriptSrc.includes('medicationScheduler.processMedicationChecks') ||
+        schedOfflineScriptSrc.includes('medicationScheduler.processMedicationChecks');
 
       assert(
-        'Static test audit confirms test-outbox and test-scheduler never invoke live notificationManager or demo accounts',
+        'Static test audit confirms outbox and scheduler suites (live + offline) never invoke live notificationManager or demo accounts',
         !usesDangerousDemoQuery && !usesUnisolatedManagerInOutbox && !usesGlobalSchedulerInTest,
         JSON.stringify({ usesDangerousDemoQuery, usesUnisolatedManagerInOutbox, usesGlobalSchedulerInTest })
       );
@@ -499,6 +512,46 @@ async function runNotificationIsolationAudit() {
         'Tampered synthetic metadata with invalid HMAC does NOT suppress provider delivery',
         tamperedMockProvider.sentPayloads.length === 1 && resTampered.isTestMode === false
       );
+
+      // Missing stable HMAC secret fails closed (no ephemeral key fallback)
+      const signedBeforeSecretRemoval = buildTrustedSyntheticOutboxFlags('k-tampered', 'n-tampered-1', testCap);
+      const prevHmac1 = process.env.SYNTHETIC_TEST_HMAC_SECRET;
+      const prevHmac2 = process.env.SUPABASE_SECRET_KEY;
+      const prevHmac3 = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      try {
+        delete process.env.SYNTHETIC_TEST_HMAC_SECRET;
+        delete process.env.SUPABASE_SECRET_KEY;
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+        let capBlocked = false;
+        try {
+          createTrustedSyntheticCapability('no-secret');
+        } catch (e: any) {
+          capBlocked = e.message.includes('[CONFIGURATION ERROR]');
+        }
+
+        let flagsBlocked = false;
+        try {
+          buildTrustedSyntheticOutboxFlags('k-no-secret', 'n-no-secret', testCap);
+        } catch (e: any) {
+          flagsBlocked = e.message.includes('[CONFIGURATION ERROR]');
+        }
+
+        const verifyRejected =
+          verifyTrustedSyntheticOutboxMetadata(
+            { ...signedBeforeSecretRemoval, idempotency_key: 'k-tampered' },
+            'n-tampered-1'
+          ) === false;
+
+        assert(
+          'Missing stable HMAC secret fails closed without ephemeral key fallback',
+          capBlocked && flagsBlocked && verifyRejected
+        );
+      } finally {
+        restoreEnv('SYNTHETIC_TEST_HMAC_SECRET', prevHmac1);
+        restoreEnv('SUPABASE_SECRET_KEY', prevHmac2);
+        restoreEnv('SUPABASE_SERVICE_ROLE_KEY', prevHmac3);
+      }
     }
 
     // 2.4 Full synthetic lifecycle survival: enqueueSyntheticTest -> claimBatch -> retry -> recover -> executeJob

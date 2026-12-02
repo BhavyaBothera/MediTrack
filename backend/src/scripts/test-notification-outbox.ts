@@ -369,7 +369,7 @@ async function runNotificationOutboxTests() {
     // 2.1 Immediate-Dispatch vs Background Worker Claim Race Test (P0-2)
     // -------------------------------------------------------------------------
     console.log('\n--- 2.1 TESTING IMMEDIATE-DISPATCH VS BACKGROUND WORKER CLAIM RACE (P0-2) ---');
-    const { data: notifRace } = await supabaseAdmin
+    const { data: notifRace, error: notifRaceErr } = await supabaseAdmin
       .from('notifications')
       .insert({
         recipient_id: patientId,
@@ -383,7 +383,10 @@ async function runNotificationOutboxTests() {
       .select('id')
       .single();
 
-    const notifRaceId = notifRace!.id;
+    if (notifRaceErr || !notifRace?.id) {
+      throw new Error(`Failed to provision notifRace fixture: ${notifRaceErr?.message || 'Missing notification ID'}`);
+    }
+    const notifRaceId = notifRace.id;
     createdNotificationIds.push(notifRaceId);
 
     const raceKey = NotificationOutbox.generateIdempotencyKey('initial_reminder', patientId, 'race_dose_p02', 'email');
@@ -445,7 +448,7 @@ async function runNotificationOutboxTests() {
     // 3. Bounded Exponential Backoff & Dead Letter State Machine (Mock Failing Provider)
     // -------------------------------------------------------------------------
     console.log('\n--- 3. TESTING BOUNDED EXPONENTIAL BACKOFF & DEAD LETTER WITH MOCK PROVIDER ---');
-    const { data: notif2 } = await supabaseAdmin
+    const { data: notif2, error: notif2Err } = await supabaseAdmin
       .from('notifications')
       .insert({
         recipient_id: patientId,
@@ -459,7 +462,10 @@ async function runNotificationOutboxTests() {
       .select('id')
       .single();
 
-    const notifId2 = notif2!.id;
+    if (notif2Err || !notif2?.id) {
+      throw new Error(`Failed to provision notif2 fixture: ${notif2Err?.message || 'Missing notification ID'}`);
+    }
+    const notifId2 = notif2.id;
     createdNotificationIds.push(notifId2);
 
     const retryKey = NotificationOutbox.generateIdempotencyKey('initial_reminder', patientId, 'test_dose_backoff', 'email');
@@ -533,7 +539,7 @@ async function runNotificationOutboxTests() {
     // -------------------------------------------------------------------------
     console.log('\n--- 4. SAFE WORKER CRASH RECOVERY, FENCING TOKENS & SYNTHETIC SURVIVAL ---');
 
-    const { data: notif3 } = await supabaseAdmin
+    const { data: notif3, error: notif3Err } = await supabaseAdmin
       .from('notifications')
       .insert({
         recipient_id: patientId,
@@ -547,7 +553,10 @@ async function runNotificationOutboxTests() {
       .select('id')
       .single();
 
-    const notifId3 = notif3!.id;
+    if (notif3Err || !notif3?.id) {
+      throw new Error(`Failed to provision notif3 fixture: ${notif3Err?.message || 'Missing notification ID'}`);
+    }
+    const notifId3 = notif3.id;
     createdNotificationIds.push(notifId3);
 
     const workerA = new NotificationOutbox('worker_alpha_instance', supabaseAdmin, { forbidLiveExternalProviders: true });
@@ -706,13 +715,16 @@ async function runNotificationOutboxTests() {
     const qhStart = `${String(startH).padStart(2, '0')}:00`;
     const qhEnd = `${String(endH).padStart(2, '0')}:00`;
 
-    await supabaseAdmin.from('notification_preferences').upsert({
+    const { error: qhPrefErr } = await supabaseAdmin.from('notification_preferences').upsert({
       user_id: patientId,
       in_app_enabled: true,
       email_enabled: true,
       quiet_hours_start: qhStart,
       quiet_hours_end: qhEnd,
     });
+    if (qhPrefErr) {
+      throw new Error(`Failed updating quiet hours preferences: ${qhPrefErr.message}`);
+    }
 
     const nonCriticalRes = await testManager.notifySyntheticTest(
       {
@@ -821,12 +833,15 @@ async function runNotificationOutboxTests() {
     }
     patientAlphaId = userAlpha.user.id;
 
-    await supabaseAdmin.from('profiles').insert({
+    const { error: alphaProfErr } = await supabaseAdmin.from('profiles').insert({
       id: patientAlphaId,
       email: `alpha_${timestamp}@synthetic.invalid`,
       full_name: 'Patient Alpha',
       role: 'patient',
     });
+    if (alphaProfErr) {
+      throw new Error(`Failed to provision Patient Alpha profile: ${alphaProfErr.message}`);
+    }
 
     const { data: userBeta, error: betaAuthErr } = await supabaseAdmin.auth.admin.createUser({
       email: `beta_${timestamp}@synthetic.invalid`,
@@ -839,12 +854,15 @@ async function runNotificationOutboxTests() {
     }
     patientBetaId = userBeta.user.id;
 
-    await supabaseAdmin.from('profiles').insert({
+    const { error: betaProfErr } = await supabaseAdmin.from('profiles').insert({
       id: patientBetaId,
       email: `beta_${timestamp}@synthetic.invalid`,
       full_name: 'Patient Beta',
       role: 'patient',
     });
+    if (betaProfErr) {
+      throw new Error(`Failed to provision Patient Beta profile: ${betaProfErr.message}`);
+    }
 
     const { data: alphaNotif, error: alphaNotifErr } = await supabaseAdmin
       .from('notifications')

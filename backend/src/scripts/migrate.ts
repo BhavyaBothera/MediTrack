@@ -421,6 +421,7 @@ export async function run(): Promise<void> {
       console.log('2. Click on "SQL Editor" -> "New query"');
       console.log('3. Run backend/migrations/001_initial_schema.sql');
       console.log('4. Run backend/migrations/002_outbox_idempotency.sql');
+      console.log('5. Run backend/migrations/003_overdue_alert_reliability.sql');
       console.log('======================================================\n');
       throw new Error(`[CONFIGURATION ERROR] Migration aborted: ${err.message}`);
     }

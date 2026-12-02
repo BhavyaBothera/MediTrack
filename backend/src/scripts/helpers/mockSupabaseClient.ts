@@ -13,6 +13,7 @@ export interface MockStoreData {
   medication_logs?: any[];
   patient_caretaker_relationships?: any[];
   caretaker_permissions?: any[];
+  overdue_alert_dispatches?: any[];
   audit_logs?: any[];
 }
 
@@ -33,6 +34,7 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
     medication_logs: [...(initialData?.medication_logs || [])],
     patient_caretaker_relationships: [...(initialData?.patient_caretaker_relationships || [])],
     caretaker_permissions: [...(initialData?.caretaker_permissions || [])],
+    overdue_alert_dispatches: [...(initialData?.overdue_alert_dispatches || [])],
     audit_logs: [...(initialData?.audit_logs || [])],
   };
 
@@ -108,6 +110,10 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
         filters.push(row => row[column] >= value);
         return builder;
       },
+      is: (column: string, value: any) => {
+        filters.push(row => (value === null ? row[column] === null || row[column] === undefined : row[column] === value));
+        return builder;
+      },
       contains: (column: string, jsonSubset: Record<string, any>) => {
         filters.push(row => {
           const val = row[column];
@@ -178,7 +184,49 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
                 };
               }
             }
-            const newRow = { id: r.id || crypto.randomUUID(), created_at: r.created_at || new Date().toISOString(), ...r };
+            if (tableName === 'overdue_alert_dispatches' && r.dose_id && r.recipient_id && r.recipient_role) {
+              const dup = table.find(
+                existing =>
+                  existing.dose_id === r.dose_id &&
+                  existing.recipient_id === r.recipient_id &&
+                  existing.recipient_role === r.recipient_role
+              );
+              if (dup) {
+                return {
+                  data: null,
+                  error: { code: '23505', message: 'duplicate key value violates unique constraint "uq_overdue_dose_recipient_role"' },
+                };
+              }
+            }
+            const defaults =
+              tableName === 'scheduled_doses'
+                ? {
+                    status: 'pending',
+                    initial_reminder_sent: false,
+                    follow_up_reminder_sent: false,
+                    caretaker_alert_sent: false,
+                    patient_overdue_alert_sent: false,
+                    overdue_alert_state: 'pending',
+                    overdue_processing_started_at: null,
+                    overdue_worker_id: null,
+                    overdue_claim_token: null,
+                    overdue_last_error: null,
+                  }
+                : tableName === 'overdue_alert_dispatches'
+                ? {
+                    status: 'pending',
+                    attempts: 0,
+                    notification_id: null,
+                    last_error: null,
+                    dispatched_at: null,
+                  }
+                : {};
+            const newRow = {
+              id: r.id || crypto.randomUUID(),
+              created_at: r.created_at || new Date().toISOString(),
+              ...defaults,
+              ...r,
+            };
             table.push(newRow);
             inserted.push(enrichJoinedRow(tableName, newRow));
           }
@@ -188,9 +236,17 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
           const rows = Array.isArray(upsertData) ? upsertData : [upsertData];
           const upserted: any[] = [];
           for (const r of rows) {
-            const idx = r.user_id
-              ? table.findIndex(existing => existing.user_id === r.user_id)
-              : table.findIndex(existing => existing.id && existing.id === r.id);
+            const idx =
+              tableName === 'overdue_alert_dispatches' && r.dose_id && r.recipient_id && r.recipient_role
+                ? table.findIndex(
+                    existing =>
+                      existing.dose_id === r.dose_id &&
+                      existing.recipient_id === r.recipient_id &&
+                      existing.recipient_role === r.recipient_role
+                  )
+                : r.user_id
+                ? table.findIndex(existing => existing.user_id === r.user_id)
+                : table.findIndex(existing => existing.id && existing.id === r.id);
             if (idx >= 0) {
               table[idx] = { ...table[idx], ...r };
               upserted.push(table[idx]);
@@ -252,3 +308,4 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
     _store: store,
   };
 }
+

@@ -529,6 +529,89 @@ export class NotificationOutbox {
   }
 
   /**
+   * Processes any ready queued/retrying outbox jobs belonging to a specific parent notificationId.
+   * Leaves already-delivered channels (such as in_app) completely untouched.
+   */
+  async processPendingForNotification(
+    notificationId: string,
+    providers: Map<string, NotificationProvider>
+  ): Promise<{ processed: number; successful: number; failed: number }> {
+    for (const provider of providers.values()) {
+      this.assertSafeProviderForOutbox(provider);
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: pendingLogs, error } = await this.client
+      .from('notification_delivery_logs')
+      .select(`
+        id,
+        notification_id,
+        channel,
+        recipient_address,
+        status,
+        attempts,
+        provider_response,
+        notification:notifications (
+          id,
+          recipient_id,
+          patient_id,
+          type,
+          title,
+          message,
+          severity
+        )
+      `)
+      .eq('notification_id', notificationId)
+      .eq('status', 'pending');
+
+    if (error || !pendingLogs || pendingLogs.length === 0) {
+      return { processed: 0, successful: 0, failed: 0 };
+    }
+
+    let processed = 0;
+    let successful = 0;
+    let failed = 0;
+
+    for (const log of pendingLogs) {
+      const meta = log.provider_response as OutboxMetadata | null;
+      if (!meta) continue;
+      const state = meta.outbox_state;
+      if (state !== 'queued' && state !== 'retry_scheduled') continue;
+      if (meta.next_retry_at && meta.next_retry_at > nowIso) continue;
+
+      const claimToken = crypto.randomUUID();
+      const updatedMeta: OutboxMetadata = {
+        ...meta,
+        outbox_state: 'processing',
+        processing_started_at: nowIso,
+        worker_id: this.workerId,
+        claim_token: claimToken,
+        ...this.preserveTrustedSyntheticMetadata(meta, log.notification_id),
+      };
+
+      const { data: claimed, error: claimErr } = await this.client
+        .from('notification_delivery_logs')
+        .update({ provider_response: updatedMeta })
+        .eq('id', log.id)
+        .eq('status', 'pending')
+        .contains('provider_response', { outbox_state: state })
+        .select('id');
+
+      if (claimErr || !claimed || claimed.length === 0) continue;
+
+      const provider = providers.get(log.channel);
+      if (!provider) continue;
+
+      processed++;
+      const res = await this.executeJob({ ...log, provider_response: updatedMeta }, provider);
+      if (res.success) successful++;
+      else failed++;
+    }
+
+    return { processed, successful, failed };
+  }
+
+  /**
    * Processes a single claimed outbox item through its target provider.
    *
    * Safe Worker Fencing Enforcement:

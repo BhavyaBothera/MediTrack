@@ -128,13 +128,19 @@ export function restoreEnv(key: string, value: string | undefined): void {
 assertSafeExecutionEnvironment('Migration Safety & Target Validation Test Suite');
 
 async function runMigrationSafetyTests() {
+  const isOfflineMode = process.argv.includes('--offline');
+
   console.log('========================================================================');
   console.log(' MEDITRACK – DATABASE MIGRATION SAFETY & TARGET VALIDATION TEST SUITE');
+  console.log(
+    isOfflineMode
+      ? ' MODE: OFFLINE CHECKS ONLY (--offline) — RESULT IS NOT LIVE-VERIFIED'
+      : ' MODE: FULL RELEASE GATE (MANDATORY LIVE SUPABASE VERIFICATION)'
+  );
   console.log('========================================================================\n');
 
   let passed = 0;
   let failed = 0;
-  let skipped = 0;
   let incomplete = 0;
 
   function assertPass(title: string, details?: string) {
@@ -145,11 +151,6 @@ async function runMigrationSafetyTests() {
   function assertFail(title: string, details?: string) {
     console.error(`[FAIL] ${title}${details ? ` -> ${details}` : ''}`);
     failed++;
-  }
-
-  function assertSkip(title: string, reason: string) {
-    console.log(`[SKIPPED] ${title} (Reason: ${reason})`);
-    skipped++;
   }
 
   function assertIncomplete(title: string, reason: string) {
@@ -849,8 +850,12 @@ async function runMigrationSafetyTests() {
   }
 
   const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
-  if (files.includes('001_initial_schema.sql') && files.includes('002_outbox_idempotency.sql')) {
-    assertPass('SQL Guard 3.6: Migrations directory contains 001 and 002');
+  if (
+    files.includes('001_initial_schema.sql') &&
+    files.includes('002_outbox_idempotency.sql') &&
+    files.includes('003_overdue_alert_reliability.sql')
+  ) {
+    assertPass('SQL Guard 3.6: Migrations directory contains 001, 002, and 003');
   } else {
     assertFail('SQL Guard 3.6: Migrations directory files check', `Found files: ${files.join(', ')}`);
   }
@@ -926,26 +931,34 @@ async function runMigrationSafetyTests() {
   const mockClient = new MockPgClient();
 
   const initialSummary = await runMigrations(mockClient, migrationsDir);
-  if (initialSummary.applied === 2 &&
-      initialSummary.appliedVersions.includes('001') &&
-      initialSummary.appliedVersions.includes('002')) {
-    assertPass('Checksum 4.1: Initial run applies both 001 and 002 migrations');
+  if (
+    initialSummary.applied === files.length &&
+    initialSummary.appliedVersions.includes('001') &&
+    initialSummary.appliedVersions.includes('002') &&
+    initialSummary.appliedVersions.includes('003')
+  ) {
+    assertPass(`Checksum 4.1: Initial run applies all ${files.length} migrations (001, 002, 003)`);
   } else {
     assertFail('Checksum 4.1: Initial run application', `Applied: ${initialSummary.appliedVersions.join(', ')}`);
   }
 
-  if (mockClient.schemaMigrations.has('001') && mockClient.schemaMigrations.has('002')) {
-    assertPass('Checksum 4.2: public.schema_migrations recorded both versions with checksums');
+  if (
+    mockClient.schemaMigrations.has('001') &&
+    mockClient.schemaMigrations.has('002') &&
+    mockClient.schemaMigrations.has('003')
+  ) {
+    assertPass('Checksum 4.2: public.schema_migrations recorded all versions with checksums');
   } else {
     assertFail('Checksum 4.2: schema_migrations recording', `Recorded: ${Array.from(mockClient.schemaMigrations.keys()).join(', ')}`);
   }
 
-  const checksum001 = mockClient.schemaMigrations.get('001')?.checksum || '';
-  const checksum002 = mockClient.schemaMigrations.get('002')?.checksum || '';
-  if (checksum001.length === 64 && checksum002.length === 64) {
+  const allHexValid =
+    mockClient.schemaMigrations.size === files.length &&
+    Array.from(mockClient.schemaMigrations.values()).every(m => /^[0-9a-f]{64}$/.test(m.checksum));
+  if (allHexValid) {
     assertPass('Checksum 4.3: SHA-256 checksums recorded are valid 64-char hex strings');
   } else {
-    assertFail('Checksum 4.3: Checksum format check', `001: ${checksum001}, 002: ${checksum002}`);
+    assertFail('Checksum 4.3: Checksum format check', JSON.stringify(Array.from(mockClient.schemaMigrations.entries())));
   }
 
   // Missing migration checksum rejected
@@ -1010,11 +1023,14 @@ async function runMigrationSafetyTests() {
 
   // Valid unchanged checksum skipped safely
   const repeatedSummary = await runMigrations(mockClient, migrationsDir);
-  if (repeatedSummary.applied === 0 &&
-      repeatedSummary.skipped === 2 &&
-      repeatedSummary.skippedVersions.includes('001') &&
-      repeatedSummary.skippedVersions.includes('002')) {
-    assertPass('Checksum 4.7: Valid unchanged checksum skipped safely and idempotently (0 applied, 2 skipped)');
+  if (
+    repeatedSummary.applied === 0 &&
+    repeatedSummary.skipped === files.length &&
+    repeatedSummary.skippedVersions.includes('001') &&
+    repeatedSummary.skippedVersions.includes('002') &&
+    repeatedSummary.skippedVersions.includes('003')
+  ) {
+    assertPass(`Checksum 4.7: Valid unchanged checksum skipped safely and idempotently (0 applied, ${files.length} skipped)`);
   } else {
     assertFail('Checksum 4.7: Repeated migration idempotency', `Applied: ${repeatedSummary.applied}, Skipped: ${repeatedSummary.skipped}`);
   }
@@ -1073,184 +1089,199 @@ async function runMigrationSafetyTests() {
   let liveNetworkReachable = false;
   let liveUnreachableReason = '';
 
-  // Check 5.1: Database / API network reachability probe
-  try {
-    const { data: pingCheck, error: pingErr } = await supabaseAdmin
-      .from('notification_delivery_logs')
-      .select('id')
-      .limit(1);
-
-    if (pingErr && (pingErr.message?.includes('fetch failed') || (pingErr as any).cause?.code === 'ENOTFOUND')) {
-      liveUnreachableReason = pingErr.message || 'Host unresolvable';
-    } else if (pingErr) {
-      liveUnreachableReason = pingErr.message;
-    } else {
-      liveNetworkReachable = true;
-    }
-  } catch (netErr: any) {
-    liveUnreachableReason = netErr.message || 'Network unreachable';
-  }
-
-  if (liveNetworkReachable) {
-    assertPass('Live Check 5.1: Database/API network reachability verified successfully');
-
-    // Check 5.2: Live column existence
-    const { data: colData, error: colErr } = await supabaseAdmin
-      .from('notification_delivery_logs')
-      .select('id, idempotency_key')
-      .limit(1);
-
-    if (!colErr) {
-      assertPass('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database');
-    } else {
-      assertFail('Live Check 5.2: Column existence query failed', colErr.message);
-    }
-
-    // Check 5.3: Actual database uniqueness enforcement with STRICT SYNTHETIC FIXTURES
-    // Security Rule: NEVER select or mutate real patient data from profiles!
-    const syntheticId = crypto.randomUUID();
-    const syntheticEmail = `synthetic_mig_test_${Date.now()}_${syntheticId.substring(0, 8)}@meditrack.test`;
-    const testKey = `test_synthetic_idempotency_${Date.now()}_${crypto.randomUUID()}`;
-
-    let createdAuthUserId = '';
-    let testNotificationId = '';
-    const insertedLogIds: string[] = [];
-    const cleanupErrors: string[] = [];
-
-    try {
-      // Create synthetic test user in auth
-      const { data: userAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
-        email: syntheticEmail,
-        password: 'Password@123',
-        email_confirm: true,
-        user_metadata: { full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH', role: 'patient' }
-      });
-
-      if (authErr || !userAuth?.user?.id) {
-        throw new Error(`Failed to provision isolated synthetic auth user: ${authErr?.message}`);
-      }
-      createdAuthUserId = userAuth.user.id;
-
-      // Create synthetic patient profile
-      const { error: profErr } = await supabaseAdmin.from('profiles').insert({
-        id: createdAuthUserId,
-        email: syntheticEmail,
-        full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH',
-        role: 'patient',
-        timezone: 'Asia/Kolkata'
-      });
-
-      if (profErr) {
-        throw new Error(`Failed to provision isolated synthetic profile: ${profErr.message}`);
-      }
-
-      // Create fenced test notification (status: 'read', type: 'system', scheduled_for: '2099-01-01')
-      // Guarantees this notification cannot enter the normal scheduler or delivery worker pipeline
-      const { data: notifRow, error: notifErr } = await supabaseAdmin
-        .from('notifications')
-        .insert({
-          recipient_id: createdAuthUserId,
-          patient_id: createdAuthUserId,
-          type: 'system',
-          title: '[TEST ONLY - DO NOT DELIVER] Migration Safety Verification',
-          message: '[TEST ONLY] Unique constraint verification probe',
-          severity: 'info',
-          status: 'read',
-          scheduled_for: '2099-01-01T00:00:00.000Z'
-        })
-        .select('id')
-        .single();
-
-      if (notifErr || !notifRow) {
-        throw new Error(`Failed to create fenced test notification: ${notifErr?.message}`);
-      }
-      testNotificationId = notifRow.id;
-
-      // Insert first delivery log with simulated_test_mode status
-      const { data: firstLog, error: firstErr } = await supabaseAdmin
-        .from('notification_delivery_logs')
-        .insert({
-          notification_id: testNotificationId,
-          channel: 'email',
-          status: 'simulated_test_mode',
-          idempotency_key: testKey,
-          provider_response: { isTestMode: true, syntheticFixture: true }
-        })
-        .select('id')
-        .single();
-
-      if (firstErr || !firstLog?.id) {
-        throw new Error(`First insert with unique idempotency key failed: ${firstErr?.message}`);
-      }
-      insertedLogIds.push(firstLog.id);
-
-      // Attempt second insertion with IDENTICAL idempotency_key
-      const { data: secondLog, error: secondErr } = await supabaseAdmin
-        .from('notification_delivery_logs')
-        .insert({
-          notification_id: testNotificationId,
-          channel: 'email',
-          status: 'simulated_test_mode',
-          idempotency_key: testKey,
-          provider_response: { isTestMode: true, duplicateAttempt: true }
-        })
-        .select('id')
-        .single();
-
-      // P1 Requirement: Track second log ID if it unexpectedly succeeds
-      if (secondLog?.id) {
-        insertedLogIds.push(secondLog.id);
-      }
-
-      const isUniqueViolation =
-        secondErr &&
-        (secondErr.code === '23505' ||
-          secondErr.message.includes('duplicate key') ||
-          secondErr.message.includes('violates unique constraint') ||
-          secondErr.details?.includes('already exists'));
-
-      if (isUniqueViolation) {
-        assertPass('Live Check 5.3: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database');
-      } else {
-        assertFail(
-          'Live Check 5.3: Duplicate idempotency key not rejected by database constraint',
-          secondErr?.message || `Second insert unexpectedly succeeded with log ID ${secondLog?.id}`
-        );
-      }
-    } catch (testErr: any) {
-      assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
-    } finally {
-      // Deterministic cleanup using production cleanup helper with rigorous resource attribution
-      const cleanupResult = await cleanupSyntheticTestFixtures({
-        deliveryLogIds: insertedLogIds,
-        notificationIds: testNotificationId ? [testNotificationId] : [],
-        authUserId: createdAuthUserId,
-        client: supabaseAdmin,
-      });
-
-      if (!cleanupResult.success) {
-        console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupResult.errors.join('\n')}\n`);
-        assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupResult.errors.join('; '));
-      } else if (cleanupResult.cleanedCount > 0) {
-        assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
-      }
-    }
-  } else {
-    console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Host "${approvedRef}.supabase.co" could not be reached (${liveUnreachableReason}).`);
-    console.warn(`⚠️  In accordance with MediTrack release policy, unexecuted live database checks are recorded as INCOMPLETE.\n`);
+  if (isOfflineMode) {
+    console.warn('\n⚠️  [OFFLINE MODE] --offline specified: Live Supabase database checks did NOT execute.');
+    console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 3 INCOMPLETE checks.\n');
 
     assertIncomplete(
       'Live Check 5.1: Database/API network reachability',
-      `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
     );
     assertIncomplete(
       'Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database',
-      `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
     );
     assertIncomplete(
       'Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database',
-      `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
     );
+  } else {
+    // Check 5.1: Database / API network reachability probe
+    try {
+      const { error: pingErr } = await supabaseAdmin
+        .from('notification_delivery_logs')
+        .select('id')
+        .limit(1);
+
+      if (pingErr) {
+        const errCause = (pingErr as any).cause;
+        liveUnreachableReason = errCause?.code
+          ? `${pingErr.message} (${errCause.code})`
+          : pingErr.message || 'Database probe error';
+      } else {
+        liveNetworkReachable = true;
+      }
+    } catch (netErr: any) {
+      const errCause = netErr?.cause;
+      liveUnreachableReason = errCause?.code
+        ? `${netErr.message} (${errCause.code})`
+        : netErr.message || 'Network unreachable';
+    }
+
+    if (liveNetworkReachable) {
+      assertPass('Live Check 5.1: Database/API network reachability verified successfully');
+
+      // Check 5.2: Live column existence
+      const { error: colErr } = await supabaseAdmin
+        .from('notification_delivery_logs')
+        .select('id, idempotency_key')
+        .limit(1);
+
+      if (!colErr) {
+        assertPass('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database');
+      } else {
+        assertFail('Live Check 5.2: Column existence query failed', colErr.message);
+      }
+
+      // Check 5.3: Actual database uniqueness enforcement with STRICT SYNTHETIC FIXTURES
+      const syntheticId = crypto.randomUUID();
+      const syntheticEmail = `synthetic_mig_test_${Date.now()}_${syntheticId.substring(0, 8)}@synthetic.invalid`;
+      const testKey = `test_synthetic_idempotency_${Date.now()}_${crypto.randomUUID()}`;
+
+      let createdAuthUserId = '';
+      let testNotificationId = '';
+      const insertedLogIds: string[] = [];
+
+      try {
+        const { data: userAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+          email: syntheticEmail,
+          password: 'Password@123',
+          email_confirm: true,
+          user_metadata: { full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH', role: 'patient' }
+        });
+
+        if (authErr || !userAuth?.user?.id) {
+          throw new Error(`Failed to provision isolated synthetic auth user: ${authErr?.message}`);
+        }
+        createdAuthUserId = userAuth.user.id;
+
+        const { error: profErr } = await supabaseAdmin.from('profiles').insert({
+          id: createdAuthUserId,
+          email: syntheticEmail,
+          full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH',
+          role: 'patient',
+          timezone: 'Asia/Kolkata'
+        });
+
+        if (profErr) {
+          throw new Error(`Failed to provision isolated synthetic profile: ${profErr.message}`);
+        }
+
+        const { data: notifRow, error: notifErr } = await supabaseAdmin
+          .from('notifications')
+          .insert({
+            recipient_id: createdAuthUserId,
+            patient_id: createdAuthUserId,
+            type: 'system',
+            title: '[TEST ONLY - DO NOT DELIVER] Migration Safety Verification',
+            message: '[TEST ONLY] Unique constraint verification probe',
+            severity: 'info',
+            status: 'read',
+            scheduled_for: '2099-01-01T00:00:00.000Z'
+          })
+          .select('id')
+          .single();
+
+        if (notifErr || !notifRow) {
+          throw new Error(`Failed to create fenced test notification: ${notifErr?.message}`);
+        }
+        testNotificationId = notifRow.id;
+
+        const liveMigCap = createTrustedSyntheticCapability('migration-safety-live-suite-5');
+        const liveFlags1 = buildTrustedSyntheticOutboxFlags(testKey, testNotificationId, liveMigCap);
+
+        const { data: firstLog, error: firstErr } = await supabaseAdmin
+          .from('notification_delivery_logs')
+          .insert({
+            notification_id: testNotificationId,
+            channel: 'email',
+            status: 'simulated_test_mode',
+            idempotency_key: testKey,
+            provider_response: { ...liveFlags1, idempotency_key: testKey }
+          })
+          .select('id')
+          .single();
+
+        if (firstErr || !firstLog?.id) {
+          throw new Error(`First insert with unique idempotency key failed: ${firstErr?.message}`);
+        }
+        insertedLogIds.push(firstLog.id);
+
+        const { data: secondLog, error: secondErr } = await supabaseAdmin
+          .from('notification_delivery_logs')
+          .insert({
+            notification_id: testNotificationId,
+            channel: 'email',
+            status: 'simulated_test_mode',
+            idempotency_key: testKey,
+            provider_response: { ...liveFlags1, idempotency_key: testKey }
+          })
+          .select('id')
+          .single();
+
+        if (secondLog?.id) {
+          insertedLogIds.push(secondLog.id);
+        }
+
+        const isUniqueViolation =
+          secondErr &&
+          (secondErr.code === '23505' ||
+            secondErr.message.includes('duplicate key') ||
+            secondErr.message.includes('violates unique constraint') ||
+            secondErr.details?.includes('already exists'));
+
+        if (isUniqueViolation) {
+          assertPass('Live Check 5.3: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database');
+        } else {
+          assertFail(
+            'Live Check 5.3: Duplicate idempotency key not rejected by database constraint',
+            secondErr?.message || `Second insert unexpectedly succeeded with log ID ${secondLog?.id}`
+          );
+        }
+      } catch (testErr: any) {
+        assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
+      } finally {
+        const cleanupResult = await cleanupSyntheticTestFixtures({
+          deliveryLogIds: insertedLogIds,
+          notificationIds: testNotificationId ? [testNotificationId] : [],
+          authUserId: createdAuthUserId,
+          client: supabaseAdmin,
+        });
+
+        if (!cleanupResult.success) {
+          console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupResult.errors.join('\n')}\n`);
+          assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupResult.errors.join('; '));
+        } else if (cleanupResult.cleanedCount > 0) {
+          assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
+        }
+      }
+    } else {
+      console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Host "${approvedRef}.supabase.co" could not be reached (${liveUnreachableReason}).`);
+      console.warn(`⚠️  In accordance with MediTrack release policy, unexecuted live database checks are recorded as INCOMPLETE.\n`);
+
+      assertIncomplete(
+        'Live Check 5.1: Database/API network reachability',
+        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      );
+      assertIncomplete(
+        'Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database',
+        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      );
+      assertIncomplete(
+        'Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database',
+        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
+      );
+    }
   }
 
   // =========================================================================
@@ -1796,19 +1827,22 @@ async function runMigrationSafetyTests() {
   console.log(' MIGRATION SAFETY TEST RESULTS:');
   console.log(` PASSED:     ${passed}`);
   console.log(` FAILED:     ${failed}`);
-  console.log(` SKIPPED:    ${skipped}`);
   console.log(` INCOMPLETE: ${incomplete}`);
   console.log('========================================================================');
 
-  if (failed > 0) {
-    console.error(`\n❌ Migration safety verification failed with ${failed} failure(s).\n`);
+  if (failed > 0 || passed === 0) {
+    console.error(`\n❌ [RELEASE GATE FAILED] Migration safety verification failed with ${failed} failure(s) and ${incomplete} incomplete check(s).\n`);
+    process.exit(1);
+  } else if (isOfflineMode) {
+    console.warn(`\n⚠️  OFFLINE CHECKS PASSED — NOT LIVE-VERIFIED (${incomplete} live database check(s) INCOMPLETE).`);
+    console.warn(`⚠️  Live Supabase checks did NOT execute (--offline). Release gate is NOT satisfied.\n`);
+    process.exit(0);
+  } else if (incomplete > 0) {
+    console.error(`\n❌ [RELEASE GATE FAILED] ${incomplete} mandatory live database check(s) are INCOMPLETE (NOT PASSED).`);
+    console.error(`❌ Release gate requires live Supabase verification when online. Re-run when the approved test host is reachable (or run test:migration:offline for offline-only checks).\n`);
     process.exit(1);
   } else {
-    console.log(`\n✅ Local migration safety, strict SUPABASE_URL validation, and checksum integrity verified successfully.`);
-    if (incomplete > 0) {
-      console.warn(`\n⚠️  [RELEASE READINESS NOTICE] ${incomplete} live database check(s) remain INCOMPLETE.`);
-      console.warn(`⚠️  Incomplete live database checks prevent release approval. Live checks must execute when database is reachable.\n`);
-    }
+    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks passed.\n`);
     process.exit(0);
   }
 }

@@ -3,7 +3,6 @@ import { isProduction } from '../utils/environmentGuard';
 import { DeliveryResult, NotificationPayload, NotificationProvider } from './provider.interface';
 
 const TRUSTED_SYNTHETIC_CAPABILITY_SYMBOL = Symbol('MediTrack.TrustedSyntheticCapability');
-const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32).toString('hex');
 
 export interface TrustedSyntheticTestCapability {
   readonly [TRUSTED_SYNTHETIC_CAPABILITY_SYMBOL]: true;
@@ -58,17 +57,36 @@ export class UntrustedSyntheticControlError extends Error {
   }
 }
 
-function getSyntheticHmacSecret(): string {
-  return (
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    EPHEMERAL_FALLBACK_KEY
-  );
+function resolveConfiguredSyntheticHmacSecret(): string | null {
+  const candidates = [
+    process.env.SYNTHETIC_TEST_HMAC_SECRET,
+    process.env.SUPABASE_SECRET_KEY,
+    process.env.SUPABASE_SERVICE_ROLE_KEY,
+  ];
+  for (const candidate of candidates) {
+    const trimmed = (candidate || '').trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+function getRequiredSyntheticHmacSecret(): string {
+  const secret = resolveConfiguredSyntheticHmacSecret();
+  if (!secret) {
+    throw new Error(
+      '[CONFIGURATION ERROR] A stable HMAC secret (SYNTHETIC_TEST_HMAC_SECRET, SUPABASE_SECRET_KEY, or SUPABASE_SERVICE_ROLE_KEY) ' +
+      'is required for persisted synthetic metadata verification. Refusing to rely on an ephemeral key.'
+    );
+  }
+  return secret;
 }
 
 /**
  * Issues a non-serializable capability for internal test infrastructure to mark
- * synthetic notifications. Unconditionally refused when NODE_ENV=production.
+ * synthetic notifications. Unconditionally refused when NODE_ENV=production or when
+ * a stable HMAC secret is unavailable.
  */
 export function createTrustedSyntheticCapability(suiteName: string): TrustedSyntheticTestCapability {
   if (isProduction()) {
@@ -76,6 +94,7 @@ export function createTrustedSyntheticCapability(suiteName: string): TrustedSynt
       '[CRITICAL SECURITY REJECTION] Synthetic test capabilities cannot be issued when NODE_ENV=production.'
     );
   }
+  getRequiredSyntheticHmacSecret();
   const normalizedSuite = (suiteName || '').trim();
   if (!normalizedSuite) {
     throw new Error('[CONFIGURATION REJECTION] Suite name is required to issue a trusted synthetic capability.');
@@ -112,7 +131,7 @@ export function isValidTrustedSyntheticCapability(cap: unknown): cap is TrustedS
  */
 export function computeSyntheticOutboxHmac(idempotencyKey: string, notificationId: string): string {
   return crypto
-    .createHmac('sha256', getSyntheticHmacSecret())
+    .createHmac('sha256', getRequiredSyntheticHmacSecret())
     .update(`meditrack:synthetic:v1:${notificationId}:${idempotencyKey}`)
     .digest('hex');
 }
@@ -148,7 +167,7 @@ export function buildTrustedSyntheticOutboxFlags(
 
 /**
  * Verifies whether persisted outbox metadata carries authentic, untampered internal synthetic classification.
- * Always returns false in production mode or if metadata appears forged without valid server HMAC.
+ * Fails closed: returns false in production mode, if no stable HMAC secret is configured, or if HMAC is invalid.
  */
 export function verifyTrustedSyntheticOutboxMetadata(meta: any, notificationId?: string): boolean {
   if (isProduction()) {
@@ -171,6 +190,10 @@ export function verifyTrustedSyntheticOutboxMetadata(meta: any, notificationId?:
 
   const boundNotificationId = notificationId || meta.synthetic_notification_id || '';
   if (!boundNotificationId || (notificationId && meta.synthetic_notification_id && notificationId !== meta.synthetic_notification_id)) {
+    return false;
+  }
+
+  if (!resolveConfiguredSyntheticHmacSecret()) {
     return false;
   }
 
@@ -354,6 +377,7 @@ export interface CleanupPatientSuiteParams {
   notificationIds?: string[];
   deliveryLogIds?: string[];
   relationshipIds?: string[];
+  doseIds?: string[];
 }
 
 export interface CleanupPatientSuiteResult {
@@ -384,6 +408,12 @@ export async function cleanupSyntheticTestResources(
     } catch (e: any) {
       errors.push(`[RESOURCE: ${resourceLabel}] Exception deleting ${idLabel}: ${e.message}`);
     }
+  }
+
+  for (const doseId of params.doseIds || []) {
+    await runDelete('overdue_alert_dispatches', doseId, () =>
+      client.from('overdue_alert_dispatches').delete().eq('dose_id', doseId)
+    );
   }
 
   for (const logId of params.deliveryLogIds || []) {

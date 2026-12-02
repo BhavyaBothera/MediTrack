@@ -19,10 +19,19 @@ export class InAppProvider implements NotificationProvider {
     try {
       // In-app notifications are stored in public.notifications
       // Mark notification as delivered in DB
-      await this.client
+      const { error } = await this.client
         .from('notifications')
         .update({ status: 'delivered' })
         .eq('id', payload.notificationId);
+
+      if (error) {
+        return {
+          channel: 'in_app',
+          success: false,
+          isTestMode: false,
+          error: error.message || 'Failed to update in-app notification status',
+        };
+      }
 
       return {
         channel: 'in_app',
