@@ -249,10 +249,65 @@ export class MedicationScheduler {
   }
 
   /**
+   * Durably updates `overdue_alert_dispatches` only while the worker still holds
+   * the active claim token on an `'overdue'` dose, and inspects `{ data, error }`.
+   */
+  private async persistOverdueDispatchUpdate(params: {
+    doseId: string;
+    claimToken: string;
+    dispatchRowId: string;
+    fields: Record<string, any>;
+    context: string;
+  }): Promise<{ ok: boolean; fencedOut?: boolean; data?: any; error?: string }> {
+    const { data: liveDose, error: liveDoseErr } = await this.client
+      .from('scheduled_doses')
+      .select('status, overdue_claim_token')
+      .eq('id', params.doseId)
+      .single();
+
+    if (
+      liveDoseErr ||
+      !liveDose ||
+      liveDose.status !== 'overdue' ||
+      liveDose.overdue_claim_token !== params.claimToken
+    ) {
+      return {
+        ok: false,
+        fencedOut: true,
+        error: `Lost dose claim or dose transitioned before ${params.context} (status=${liveDose?.status || 'unknown'})`,
+      };
+    }
+
+    const { data: updatedRows, error: updateErr } = await this.client
+      .from('overdue_alert_dispatches')
+      .update(params.fields)
+      .eq('id', params.dispatchRowId)
+      .select('*');
+
+    if (updateErr) {
+      this.assertOverdueSchemaAvailable(updateErr, params.context);
+      return {
+        ok: false,
+        error: `Failed ${params.context}: ${updateErr.message}`,
+      };
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return {
+        ok: false,
+        error: `Failed ${params.context}: zero rows updated in overdue_alert_dispatches`,
+      };
+    }
+
+    return { ok: true, data: updatedRows[0] };
+  }
+
+  /**
    * Ensures per-recipient overdue alert idempotency and failure isolation:
    * - Recipients already recorded with status='dispatched' are never re-sent on retries/recoveries.
-   * - Verifies claim_token ownership and status='overdue' before issuing any alert.
-   * - Tracks partial outbox failures without duplicating already-delivered channels.
+   * - Verifies claim_token ownership and status='overdue' before issuing or saving any alert.
+   * - Fails closed on delivery-log read/refresh errors without calling dispatchAlert() again.
+   * - Inspects every `overdue_alert_dispatches` state write and never returns ok=true if persistence fails.
    */
   private async ensureAndDispatchOverdueRecipient(params: {
     doseId: string;
@@ -329,69 +384,195 @@ export class MedicationScheduler {
       };
     }
 
-    // If an earlier attempt already persisted a notification + delivery logs, avoid duplicating sent channels
+    const nextAttempts = (dispatchRow.attempts || 0) + 1;
+
+    // Recover orphan notification_id if an earlier cycle created the notification + logs right before
+    // `overdue_alert_dispatches` state write failed
+    if (!dispatchRow.notification_id) {
+      const { data: priorNotif, error: priorNotifErr } = await this.client
+        .from('notifications')
+        .select('id')
+        .eq('dose_id', doseId)
+        .eq('recipient_id', recipientId)
+        .eq('type', payload.type)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (priorNotifErr) {
+        const errMsg = `Failed checking existing overdue notification before dispatch: ${priorNotifErr.message}`;
+        const saveRes = await this.persistOverdueDispatchUpdate({
+          doseId,
+          claimToken,
+          dispatchRowId: dispatchRow.id,
+          fields: {
+            status: 'failed',
+            attempts: nextAttempts,
+            last_error: errMsg,
+          },
+          context: 'recording notification lookup error',
+        });
+        return {
+          ok: false,
+          fencedOut: saveRes.fencedOut,
+          error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
+        };
+      }
+
+      if (priorNotif?.id) {
+        dispatchRow = { ...dispatchRow, notification_id: priorNotif.id };
+      }
+    }
+
+    // If a notification_id exists, inspect its delivery logs strictly and FAIL CLOSED on read/refresh errors.
+    // Never fall through to dispatchAlert() when reading or refreshing delivery logs errors.
     if (dispatchRow.notification_id) {
       const { data: existingLogs, error: logsErr } = await this.client
         .from('notification_delivery_logs')
         .select('id, channel, status, attempts, provider_response')
         .eq('notification_id', dispatchRow.notification_id);
 
-      if (!logsErr && existingLogs && existingLogs.length > 0) {
+      if (logsErr) {
+        const errMsg = `Failed querying delivery logs for notification ${dispatchRow.notification_id}: ${logsErr.message}`;
+        const saveRes = await this.persistOverdueDispatchUpdate({
+          doseId,
+          claimToken,
+          dispatchRowId: dispatchRow.id,
+          fields: {
+            status: 'failed',
+            notification_id: dispatchRow.notification_id,
+            attempts: nextAttempts,
+            last_error: errMsg,
+          },
+          context: 'recording delivery-log read error',
+        });
+        return {
+          ok: false,
+          fencedOut: saveRes.fencedOut,
+          notificationId: dispatchRow.notification_id,
+          error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
+        };
+      }
+
+      if (existingLogs && existingLogs.length > 0) {
         if (existingLogs.some((l: any) => l.status === 'pending')) {
-          await this.outbox.processPendingForNotification(
+          const pendingRes = await this.outbox.processPendingForNotification(
             dispatchRow.notification_id,
             this.notifier.getAllProviders()
           );
+          if (pendingRes.error) {
+            const errMsg = `Failed processing pending delivery logs for notification ${dispatchRow.notification_id}: ${pendingRes.error}`;
+            const saveRes = await this.persistOverdueDispatchUpdate({
+              doseId,
+              claimToken,
+              dispatchRowId: dispatchRow.id,
+              fields: {
+                status: 'failed',
+                notification_id: dispatchRow.notification_id,
+                attempts: nextAttempts,
+                last_error: errMsg,
+              },
+              context: 'recording pending outbox processing error',
+            });
+            return {
+              ok: false,
+              fencedOut: saveRes.fencedOut,
+              notificationId: dispatchRow.notification_id,
+              error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
+            };
+          }
         }
 
-        const { data: refreshedLogs } = await this.client
+        const { data: refreshedLogs, error: refreshErr } = await this.client
           .from('notification_delivery_logs')
           .select('id, channel, status, error_message, provider_response')
           .eq('notification_id', dispatchRow.notification_id);
 
-        const logsToEvaluate = refreshedLogs || existingLogs;
+        if (refreshErr || !refreshedLogs) {
+          const errMsg = `Failed refreshing delivery logs for notification ${dispatchRow.notification_id}: ${
+            refreshErr?.message || 'Empty query response'
+          }`;
+          const saveRes = await this.persistOverdueDispatchUpdate({
+            doseId,
+            claimToken,
+            dispatchRowId: dispatchRow.id,
+            fields: {
+              status: 'failed',
+              notification_id: dispatchRow.notification_id,
+              attempts: nextAttempts,
+              last_error: errMsg,
+            },
+            context: 'recording delivery-log refresh error',
+          });
+          return {
+            ok: false,
+            fencedOut: saveRes.fencedOut,
+            notificationId: dispatchRow.notification_id,
+            error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
+          };
+        }
+
         const allTerminalSuccess =
-          logsToEvaluate.length > 0 &&
-          logsToEvaluate.every((l: any) => l.status === 'delivered' || l.status === 'simulated_test_mode');
+          refreshedLogs.length > 0 &&
+          refreshedLogs.every((l: any) => l.status === 'delivered' || l.status === 'simulated_test_mode');
 
         if (allTerminalSuccess) {
           const nowIso = new Date().toISOString();
-          await this.client
-            .from('overdue_alert_dispatches')
-            .update({
+          const saveRes = await this.persistOverdueDispatchUpdate({
+            doseId,
+            claimToken,
+            dispatchRowId: dispatchRow.id,
+            fields: {
               status: 'dispatched',
+              notification_id: dispatchRow.notification_id,
+              attempts: dispatchRow.attempts > 0 ? dispatchRow.attempts : nextAttempts,
               last_error: null,
               dispatched_at: nowIso,
-            })
-            .eq('id', dispatchRow.id);
+            },
+            context: 'recording recovered dispatched state',
+          });
+
+          if (!saveRes.ok) {
+            return {
+              ok: false,
+              fencedOut: saveRes.fencedOut,
+              notificationId: dispatchRow.notification_id,
+              error: saveRes.error,
+            };
+          }
+
           return { ok: true, notificationId: dispatchRow.notification_id };
         }
 
-        const pendingOrFailed = logsToEvaluate.filter(
+        const pendingOrFailed = refreshedLogs.filter(
           (l: any) => l.status !== 'delivered' && l.status !== 'simulated_test_mode'
         );
-        const errSummary = pendingOrFailed
-          .map((l: any) => `${l.channel}: ${l.error_message || l.status}`)
-          .join('; ');
+        const errSummary =
+          pendingOrFailed.map((l: any) => `${l.channel}: ${l.error_message || l.status}`).join('; ') ||
+          'Pending external outbox retry';
 
-        await this.client
-          .from('overdue_alert_dispatches')
-          .update({
+        const saveRes = await this.persistOverdueDispatchUpdate({
+          doseId,
+          claimToken,
+          dispatchRowId: dispatchRow.id,
+          fields: {
             status: 'failed',
-            attempts: (dispatchRow.attempts || 0) + 1,
-            last_error: errSummary || 'Pending external outbox retry',
-          })
-          .eq('id', dispatchRow.id);
+            notification_id: dispatchRow.notification_id,
+            attempts: nextAttempts,
+            last_error: errSummary,
+          },
+          context: 'recording pending/failed channel state',
+        });
 
         return {
           ok: false,
+          fencedOut: saveRes.fencedOut,
           notificationId: dispatchRow.notification_id,
-          error: errSummary || 'Pending external outbox retry',
+          error: saveRes.ok ? errSummary : `${errSummary} | ${saveRes.error}`,
         };
       }
     }
 
-    const nextAttempts = (dispatchRow.attempts || 0) + 1;
     try {
       const dispatchRes = await this.dispatchAlert(payload, syntheticCapability);
       const results = dispatchRes.results || [];
@@ -399,16 +580,28 @@ export class MedicationScheduler {
 
       if (allChannelsSucceeded) {
         const nowIso = new Date().toISOString();
-        await this.client
-          .from('overdue_alert_dispatches')
-          .update({
+        const saveRes = await this.persistOverdueDispatchUpdate({
+          doseId,
+          claimToken,
+          dispatchRowId: dispatchRow.id,
+          fields: {
             status: 'dispatched',
             notification_id: dispatchRes.notificationId,
             attempts: nextAttempts,
             last_error: null,
             dispatched_at: nowIso,
-          })
-          .eq('id', dispatchRow.id);
+          },
+          context: 'recording dispatched state',
+        });
+
+        if (!saveRes.ok) {
+          return {
+            ok: false,
+            fencedOut: saveRes.fencedOut,
+            notificationId: dispatchRes.notificationId,
+            error: saveRes.error,
+          };
+        }
 
         return { ok: true, notificationId: dispatchRes.notificationId };
       }
@@ -419,33 +612,46 @@ export class MedicationScheduler {
         .join('; ');
       const errMsg = failedMsgs || 'No notification channels succeeded';
 
-      await this.client
-        .from('overdue_alert_dispatches')
-        .update({
+      const saveRes = await this.persistOverdueDispatchUpdate({
+        doseId,
+        claimToken,
+        dispatchRowId: dispatchRow.id,
+        fields: {
           status: 'failed',
           notification_id: dispatchRes.notificationId || dispatchRow.notification_id || null,
           attempts: nextAttempts,
           last_error: errMsg,
-        })
-        .eq('id', dispatchRow.id);
+        },
+        context: 'recording failed dispatch state',
+      });
 
       return {
         ok: false,
-        notificationId: dispatchRes.notificationId,
-        error: errMsg,
+        fencedOut: saveRes.fencedOut,
+        notificationId: dispatchRes.notificationId || dispatchRow.notification_id,
+        error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
       };
     } catch (dispatchErr: any) {
       const errMsg = dispatchErr?.message || 'Unexpected notification dispatch error';
-      await this.client
-        .from('overdue_alert_dispatches')
-        .update({
+      const saveRes = await this.persistOverdueDispatchUpdate({
+        doseId,
+        claimToken,
+        dispatchRowId: dispatchRow.id,
+        fields: {
           status: 'failed',
+          notification_id: dispatchRow.notification_id || null,
           attempts: nextAttempts,
           last_error: errMsg,
-        })
-        .eq('id', dispatchRow.id);
+        },
+        context: 'recording exception dispatch failure state',
+      });
 
-      return { ok: false, error: errMsg };
+      return {
+        ok: false,
+        fencedOut: saveRes.fencedOut,
+        notificationId: dispatchRow.notification_id || null,
+        error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
+      };
     }
   }
 
@@ -827,7 +1033,7 @@ Please contact the patient to verify.`;
           patientDone && allCaretakersDone ? 'completed' : 'partial_failure';
 
         // 3. Fenced state finalization: succeeds ONLY if claim_token still matches and dose is still 'overdue'
-        await this.client
+        const { data: finalizedRows, error: finalizeErr } = await this.client
           .from('scheduled_doses')
           .update({
             patient_overdue_alert_sent: patientDone,
@@ -838,13 +1044,22 @@ Please contact the patient to verify.`;
           })
           .eq('id', dose.id)
           .eq('status', 'overdue')
-          .eq('overdue_claim_token', claimToken);
+          .eq('overdue_claim_token', claimToken)
+          .select('id');
+
+        if (finalizeErr) {
+          console.error(`[Scheduler] Failed finalizing overdue dose ${dose.id}:`, finalizeErr.message);
+        } else if (!finalizedRows || finalizedRows.length === 0) {
+          console.warn(
+            `[Scheduler] Fenced out during overdue dose finalization for ${dose.id} (claim_token=${claimToken}).`
+          );
+        }
       } catch (doseErr: any) {
         if (doseErr?.message?.includes('[DATABASE MIGRATION REQUIRED]')) {
           throw doseErr;
         }
         console.error(`[Scheduler] Error processing overdue dose ${dose.id}:`, doseErr?.message || doseErr);
-        await this.client
+        const { error: relErr } = await this.client
           .from('scheduled_doses')
           .update({
             overdue_alert_state: 'partial_failure',
@@ -853,7 +1068,11 @@ Please contact the patient to verify.`;
           })
           .eq('id', dose.id)
           .eq('status', 'overdue')
-          .eq('overdue_claim_token', claimToken);
+          .eq('overdue_claim_token', claimToken)
+          .select('id');
+        if (relErr) {
+          console.error(`[Scheduler] Failed releasing claim for overdue dose ${dose.id}:`, relErr.message);
+        }
       }
     }
   }

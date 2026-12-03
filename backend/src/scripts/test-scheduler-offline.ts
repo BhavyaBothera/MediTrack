@@ -616,6 +616,784 @@ async function runOfflineSchedulerSuite() {
           okClient._store.profiles.length === 0
       );
     }
+
+    // -------------------------------------------------------------------------
+    // TEST 8 - TEST 12: Existing notification_id Delivery-Log Handling & Fail-Closed Reads
+    // -------------------------------------------------------------------------
+    console.log('\n--- Tests 8-12: Delivery-Log Read/Refresh Error Fail-Closed & Pending/Failed Logs ---');
+    {
+      // Test 8 (Case 1): Existing notification with successful delivery logs promotes without dispatchAlert
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-log-1',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-exist-1',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-log-1',
+        type: 'caretaker_overdue_alert',
+        status: 'delivered',
+      });
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-exist-1',
+        notification_id: 'notif-exist-1',
+        channel: 'email',
+        status: 'simulated_test_mode',
+        attempts: 1,
+        provider_response: { outbox_state: 'delivered' },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-exist-1',
+        dose_id: 'dose-log-1',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-exist-1',
+        attempts: 1,
+      });
+
+      const stack1 = buildIsolatedStack(mockClient, 'log-case-1');
+      let dispatchCalls1 = 0;
+      const origSynth1 = stack1.notifier.notifySyntheticTest.bind(stack1.notifier);
+      (stack1.notifier as any).notifySyntheticTest = async (p: any, c: any) => {
+        dispatchCalls1++;
+        return origSynth1(p, c);
+      };
+
+      const sched1 = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stack1.scheduleService,
+        notificationManager: stack1.notifier,
+        notificationOutbox: stack1.outbox,
+      });
+      await sched1.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+
+      const dose1 = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-1');
+      const disp1 = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-1');
+      assert(
+        'Test 8 (Case 1): Existing notification with terminal delivered logs promotes to dispatched without duplicate notify calls',
+        dispatchCalls1 === 0 &&
+          mockClient._store.notifications.length === 1 &&
+          disp1?.status === 'dispatched' &&
+          dose1?.patient_overdue_alert_sent === true &&
+          dose1?.overdue_alert_state === 'completed'
+      );
+    }
+
+    {
+      // Test 9 (Case 2): Existing notification with pending channel log processes outbox on ready retry without duplicate notification
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-log-2',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-exist-2',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-log-2',
+        type: 'caretaker_overdue_alert',
+        status: 'sent',
+      });
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-exist-2',
+        notification_id: 'notif-exist-2',
+        channel: 'email',
+        recipient_address: `${patientId}@synthetic.invalid`,
+        status: 'pending',
+        attempts: 1,
+        provider_response: {
+          outbox_state: 'retry_scheduled',
+          idempotency_key: 'k-pend-2',
+          attempts: 1,
+          max_attempts: 3,
+          next_retry_at: new Date(Date.now() + 60000).toISOString(), // still backing off in future
+        },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-exist-2',
+        dose_id: 'dose-log-2',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-exist-2',
+        attempts: 1,
+      });
+
+      const stack2 = buildIsolatedStack(mockClient, 'log-case-2');
+      let dispatchCalls2 = 0;
+      (stack2.notifier as any).notifySyntheticTest = async () => {
+        dispatchCalls2++;
+        throw new Error('Should not call dispatchAlert when existing logs exist');
+      };
+
+      const sched2 = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stack2.scheduleService,
+        notificationManager: stack2.notifier,
+        notificationOutbox: stack2.outbox,
+      });
+
+      // Cycle A: next_retry_at is in future -> remains pending/failed, 0 duplicate dispatches
+      await sched2.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const dispPendingAfterA = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-2');
+      const doseAfterA = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-2');
+
+      // Advance retry timestamp so Cycle B delivers the pending log cleanly
+      mockClient._store.notification_delivery_logs[0].provider_response.next_retry_at = new Date(
+        Date.now() - 1000
+      ).toISOString();
+      await sched2.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const dispPendingAfterB = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-2');
+      const doseAfterB = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-2');
+      const finalLogB = mockClient._store.notification_delivery_logs[0];
+
+      assert(
+        'Test 9 (Case 2): Pending channel logs wait cleanly, complete via outbox when due, and never call dispatchAlert',
+        dispatchCalls2 === 0 &&
+          mockClient._store.notifications.length === 1 &&
+          dispPendingAfterA?.status === 'failed' &&
+          doseAfterA?.overdue_alert_state === 'partial_failure' &&
+          dispPendingAfterB?.status === 'dispatched' &&
+          doseAfterB?.overdue_alert_state === 'completed' &&
+          finalLogB?.status === 'delivered'
+      );
+    }
+
+    {
+      // Test 10 (Case 3): Existing notification with failed (dead-letter) channel log keeps failed state without dispatchAlert
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-log-3',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-exist-3',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-log-3',
+        type: 'caretaker_overdue_alert',
+        status: 'failed',
+      });
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-exist-3',
+        notification_id: 'notif-exist-3',
+        channel: 'email',
+        status: 'failed',
+        error_message: 'Dead Letter: permanent 550 bounce',
+        attempts: 3,
+        provider_response: { outbox_state: 'dead_letter' },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-exist-3',
+        dose_id: 'dose-log-3',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-exist-3',
+        attempts: 1,
+      });
+
+      const stack3 = buildIsolatedStack(mockClient, 'log-case-3');
+      let dispatchCalls3 = 0;
+      (stack3.notifier as any).notifySyntheticTest = async () => {
+        dispatchCalls3++;
+        return { notificationId: 'unexpected-dup', results: [] };
+      };
+
+      const sched3 = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stack3.scheduleService,
+        notificationManager: stack3.notifier,
+        notificationOutbox: stack3.outbox,
+      });
+      await sched3.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+
+      const disp3 = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-3');
+      const dose3 = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-3');
+      assert(
+        'Test 10 (Case 3): Existing notification with failed channel logs stays failed, preserves notification_id, and calls dispatchAlert 0 times',
+        dispatchCalls3 === 0 &&
+          mockClient._store.notifications.length === 1 &&
+          disp3?.status === 'failed' &&
+          disp3?.notification_id === 'notif-exist-3' &&
+          Boolean(disp3?.last_error?.includes('550 bounce')) &&
+          dose3?.patient_overdue_alert_sent === false &&
+          dose3?.overdue_alert_state === 'partial_failure'
+      );
+    }
+
+    {
+      // Test 11 (Case 4): Initial delivery-log read error FAILS CLOSED without creating a duplicate notification
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-log-4',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-exist-4',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-log-4',
+        type: 'caretaker_overdue_alert',
+        status: 'delivered',
+      });
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-exist-4',
+        notification_id: 'notif-exist-4',
+        channel: 'email',
+        status: 'delivered',
+        attempts: 1,
+        provider_response: { outbox_state: 'delivered' },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-exist-4',
+        dose_id: 'dose-log-4',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-exist-4',
+        attempts: 1,
+      });
+
+      let failInitialLogRead = true;
+      const baseFrom4 = mockClient.from.bind(mockClient);
+      const wrappedClient4: any = {
+        ...mockClient,
+        from: (table: string) => {
+          const qb = baseFrom4(table);
+          if (table === 'notification_delivery_logs' && failInitialLogRead) {
+            const origSelect = qb.select.bind(qb);
+            qb.select = (fields?: string, opts?: any) => {
+              const inner = origSelect(fields, opts);
+              inner.then = (resolve: any, reject: any) =>
+                Promise.resolve({ data: null, error: { message: 'transient delivery_logs read timeout' } }).then(
+                  resolve,
+                  reject
+                );
+              return inner;
+            };
+          }
+          return qb;
+        },
+      };
+
+      const stack4 = buildIsolatedStack(wrappedClient4, 'log-case-4');
+      let dispatchCalls4 = 0;
+      (stack4.notifier as any).notifySyntheticTest = async () => {
+        dispatchCalls4++;
+        return { notificationId: 'dup-notif-4', results: [{ channel: 'in_app', success: true, isTestMode: false }] };
+      };
+
+      const sched4 = new MedicationScheduler({
+        client: wrappedClient4,
+        scheduleService: stack4.scheduleService,
+        notificationManager: stack4.notifier,
+        notificationOutbox: stack4.outbox,
+      });
+
+      // Cycle 1: log read fails -> fails closed, ZERO calls to dispatchAlert
+      await sched4.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const disp4AfterFail = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-4');
+      const dose4AfterFail = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-4');
+
+      // Cycle 2: log read succeeds -> safely promotes without calling dispatchAlert
+      failInitialLogRead = false;
+      await sched4.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const disp4AfterRecover = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-4');
+      const dose4AfterRecover = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-4');
+
+      assert(
+        'Test 11 (Case 4): Initial log query failure does NOT call dispatchAlert or create duplicates, preserves notification_id, and retries safely',
+        dispatchCalls4 === 0 &&
+          mockClient._store.notifications.length === 1 &&
+          disp4AfterFail?.status === 'failed' &&
+          disp4AfterFail?.notification_id === 'notif-exist-4' &&
+          Boolean(disp4AfterFail?.last_error?.includes('transient delivery_logs read timeout')) &&
+          dose4AfterFail?.patient_overdue_alert_sent === false &&
+          dose4AfterFail?.overdue_alert_state === 'partial_failure' &&
+          disp4AfterRecover?.status === 'dispatched' &&
+          dose4AfterRecover?.patient_overdue_alert_sent === true &&
+          dose4AfterRecover?.overdue_alert_state === 'completed'
+      );
+    }
+
+    {
+      // Test 12 (Case 5): Refreshed delivery-log query error does NOT use stale results and does NOT call dispatchAlert
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-log-5',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-exist-5',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-log-5',
+        type: 'caretaker_overdue_alert',
+        status: 'delivered',
+      });
+      // Already delivered log, though we simulate refresh select error on 2nd select call
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-exist-5',
+        notification_id: 'notif-exist-5',
+        channel: 'email',
+        status: 'delivered',
+        attempts: 1,
+        provider_response: { outbox_state: 'delivered' },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-exist-5',
+        dose_id: 'dose-log-5',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-exist-5',
+        attempts: 1,
+      });
+
+      let logSelectSeq = 0;
+      let failRefreshQuery = true;
+      const baseFrom5 = mockClient.from.bind(mockClient);
+      const wrappedClient5: any = {
+        ...mockClient,
+        from: (table: string) => {
+          const qb = baseFrom5(table);
+          if (table === 'notification_delivery_logs' && failRefreshQuery) {
+            const origSelect = qb.select.bind(qb);
+            qb.select = (fields?: string, opts?: any) => {
+              const inner = origSelect(fields, opts);
+              if (typeof fields === 'string' && fields.includes('error_message')) {
+                // This is specifically the refreshedLogs query
+                logSelectSeq++;
+                inner.then = (resolve: any, reject: any) =>
+                  Promise.resolve({ data: null, error: { message: 'refreshedLogs DB timeout' } }).then(resolve, reject);
+              }
+              return inner;
+            };
+          }
+          return qb;
+        },
+      };
+
+      const stack5 = buildIsolatedStack(wrappedClient5, 'log-case-5');
+      let dispatchCalls5 = 0;
+      (stack5.notifier as any).notifySyntheticTest = async () => {
+        dispatchCalls5++;
+        return { notificationId: 'dup-notif-5', results: [] };
+      };
+
+      const sched5 = new MedicationScheduler({
+        client: wrappedClient5,
+        scheduleService: stack5.scheduleService,
+        notificationManager: stack5.notifier,
+        notificationOutbox: stack5.outbox,
+      });
+
+      await sched5.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const disp5AfterRefreshFail = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-5');
+      const dose5AfterRefreshFail = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-5');
+
+      // Retry with refresh query restored -> recovers cleanly
+      failRefreshQuery = false;
+      await sched5.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const disp5AfterHeal = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-exist-5');
+      const dose5AfterHeal = mockClient._store.scheduled_doses.find(d => d.id === 'dose-log-5');
+
+      assert(
+        'Test 12 (Case 5): Refreshed log query error ignores stale logs, refuses dispatchAlert (0 duplicates), and retries cleanly',
+        logSelectSeq === 1 &&
+          dispatchCalls5 === 0 &&
+          mockClient._store.notifications.length === 1 &&
+          disp5AfterRefreshFail?.status === 'failed' &&
+          Boolean(disp5AfterRefreshFail?.last_error?.includes('refreshedLogs DB timeout')) &&
+          dose5AfterRefreshFail?.patient_overdue_alert_sent === false &&
+          dose5AfterRefreshFail?.overdue_alert_state === 'partial_failure' &&
+          disp5AfterHeal?.status === 'dispatched' &&
+          dose5AfterHeal?.overdue_alert_state === 'completed'
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 13 - TEST 16: Durable State-Update Failure Handling on overdue_alert_dispatches
+    // -------------------------------------------------------------------------
+    console.log('\n--- Tests 13-16: Failure Injection on overdue_alert_dispatches State Updates ---');
+    function wrapDispatchUpdateFailure(
+      mockClient: ReturnType<typeof createMockSupabaseClient>,
+      shouldFailUpdate: (fields: any) => string | null
+    ) {
+      const baseFrom = mockClient.from.bind(mockClient);
+      return {
+        ...mockClient,
+        from: (table: string) => {
+          const qb = baseFrom(table);
+          if (table === 'overdue_alert_dispatches') {
+            const origUpdate = qb.update.bind(qb);
+            qb.update = (payload: any) => {
+              const errMsg = shouldFailUpdate(payload);
+              const uq = origUpdate(payload);
+              if (errMsg) {
+                uq.then = (resolve: any, reject: any) =>
+                  Promise.resolve({ data: null, error: { message: errMsg } }).then(resolve, reject);
+                const origSelect = uq.select.bind(uq);
+                uq.select = () => ({
+                  then: (resolve: any, reject: any) =>
+                    Promise.resolve({ data: null, error: { message: errMsg } }).then(resolve, reject),
+                  single: async () => ({ data: null, error: { message: errMsg } }),
+                });
+              }
+              return uq;
+            };
+          }
+          return qb;
+        },
+      };
+    }
+
+    {
+      // Test 13: Successful-dispatch state update fails -> must NOT report ok/completed -> retries without duplicate notif
+      const { mockClient, patientId } = seedOverdueFixture({ doseId: 'dose-upd-1', caretakerIds: [] });
+      let failDispatchedWrite = true;
+      const wrapped = wrapDispatchUpdateFailure(mockClient, fields =>
+        failDispatchedWrite && fields.status === 'dispatched' ? 'DB write failed saving dispatched status' : null
+      );
+      const stack = buildIsolatedStack(wrapped, 'upd-fail-1');
+      const sched = new MedicationScheduler({
+        client: wrapped,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+      });
+
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const doseAfterWriteErr = mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-1');
+      const dispAfterWriteErr = mockClient._store.overdue_alert_dispatches.find(d => d.dose_id === 'dose-upd-1');
+
+      // Allow DB write on next cycle -> recovers created notification without creating a second notification
+      failDispatchedWrite = false;
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const doseRecovered = mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-1');
+      const dispRecovered = mockClient._store.overdue_alert_dispatches.find(d => d.dose_id === 'dose-upd-1');
+
+      assert(
+        'Test 13: Failed dispatched state update blocks completed status and recovers cleanly on retry without duplicate notifications',
+        doseAfterWriteErr?.patient_overdue_alert_sent === false &&
+          doseAfterWriteErr?.overdue_alert_state === 'partial_failure' &&
+          Boolean(doseAfterWriteErr?.overdue_last_error?.includes('DB write failed saving dispatched status')) &&
+          dispAfterWriteErr?.status === 'pending' &&
+          doseRecovered?.patient_overdue_alert_sent === true &&
+          doseRecovered?.overdue_alert_state === 'completed' &&
+          dispRecovered?.status === 'dispatched' &&
+          mockClient._store.notifications.length === 1
+      );
+    }
+
+    {
+      // Test 14 & 15: Failed-dispatch state update fails AND retry-attempt update fails
+      const { mockClient, patientId } = seedOverdueFixture({ doseId: 'dose-upd-23', caretakerIds: [] });
+      let failFailedWrite = true;
+      const attemptsSeenInDbErrors: number[] = [];
+      const wrapped = wrapDispatchUpdateFailure(mockClient, fields => {
+        if (failFailedWrite && fields.status === 'failed') {
+          attemptsSeenInDbErrors.push(fields.attempts);
+          return `DB write failure on failed-status attempt ${fields.attempts}`;
+        }
+        return null;
+      });
+      const stack = buildIsolatedStack(wrapped, 'upd-fail-23');
+      let shouldDispatchFail = true;
+      const origSynth = stack.notifier.notifySyntheticTest.bind(stack.notifier);
+      (stack.notifier as any).notifySyntheticTest = async (p: any, c: any) => {
+        if (shouldDispatchFail) throw new Error('Provider gateway timeout');
+        return origSynth(p, c);
+      };
+      const sched = new MedicationScheduler({
+        client: wrapped,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+      });
+
+      // Attempt 1 fails dispatch AND fails state write
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const dose1 = { ...mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-23') };
+
+      // Attempt 2 (retry) fails dispatch AND fails retry-attempt update
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const dose2 = { ...mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-23') };
+
+      // Heal both and verify retry succeeds
+      failFailedWrite = false;
+      shouldDispatchFail = false;
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const dose3 = mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-23');
+
+      assert(
+        'Tests 14 & 15: Failed-dispatch and retry-attempt DB write errors are surfaced and never misreported as dispatched',
+        dose1.patient_overdue_alert_sent === false &&
+          dose1.overdue_alert_state === 'partial_failure' &&
+          Boolean(dose1.overdue_last_error?.includes('Provider gateway timeout')) &&
+          Boolean(dose1.overdue_last_error?.includes('DB write failure on failed-status attempt 1')) &&
+          dose2.overdue_alert_state === 'partial_failure' &&
+          attemptsSeenInDbErrors.length === 2 &&
+          dose3?.patient_overdue_alert_sent === true &&
+          dose3?.overdue_alert_state === 'completed'
+      );
+    }
+
+    {
+      // Test 16: Existing-log recovery update fails -> must NOT mark completed, must retry and succeed later
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-upd-4',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+        },
+      });
+      mockClient._store.notifications.push({
+        id: 'notif-rec-upd-4',
+        recipient_id: patientId,
+        patient_id: patientId,
+        dose_id: 'dose-upd-4',
+        type: 'caretaker_overdue_alert',
+        status: 'sent',
+      });
+      mockClient._store.notification_delivery_logs.push({
+        id: 'dlog-rec-upd-4',
+        notification_id: 'notif-rec-upd-4',
+        channel: 'email',
+        status: 'simulated_test_mode',
+        attempts: 1,
+        provider_response: { outbox_state: 'delivered' },
+      });
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-rec-upd-4',
+        dose_id: 'dose-upd-4',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: 'notif-rec-upd-4',
+        attempts: 1,
+      });
+
+      let failRecoveryWrite = true;
+      const wrapped = wrapDispatchUpdateFailure(mockClient, fields =>
+        failRecoveryWrite && fields.status === 'dispatched' ? 'DB write failed on recovered dispatched row' : null
+      );
+      const stack = buildIsolatedStack(wrapped, 'upd-fail-4');
+      let dispatchCalls = 0;
+      (stack.notifier as any).notifySyntheticTest = async () => {
+        dispatchCalls++;
+        return { notificationId: 'dup', results: [] };
+      };
+      const sched = new MedicationScheduler({
+        client: wrapped,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+      });
+
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const doseAfterFail = { ...mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-4') };
+      const dispAfterFail = { ...mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-rec-upd-4') };
+
+      failRecoveryWrite = false;
+      await sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      const doseAfterHeal = mockClient._store.scheduled_doses.find(d => d.id === 'dose-upd-4');
+      const dispAfterHeal = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-rec-upd-4');
+
+      assert(
+        'Test 16: Failed existing-log recovery update refuses ok=true, keeps partial_failure, and finishes on next cycle with 0 dispatchAlert calls',
+        dispatchCalls === 0 &&
+          doseAfterFail.patient_overdue_alert_sent === false &&
+          doseAfterFail.overdue_alert_state === 'partial_failure' &&
+          dispAfterFail.status === 'failed' &&
+          doseAfterHeal?.patient_overdue_alert_sent === true &&
+          doseAfterHeal?.overdue_alert_state === 'completed' &&
+          dispAfterHeal?.status === 'dispatched'
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 17 & TEST 18: Mid-Processing Claim Loss & Dose Confirmed Taken Race Fences
+    // -------------------------------------------------------------------------
+    console.log('\n--- Tests 17-18: Claim Loss While Processing & Concurrent Dose Taken Fencing ---');
+    {
+      // Test 17: Worker A loses claim while paused inside dispatchAlert -> Worker B reclaims & completes -> Worker A cannot overwrite
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-fence-loss',
+        caretakerIds: [],
+      });
+      const stackA = buildIsolatedStack(mockClient, 'fence-worker-a');
+      const stackB = buildIsolatedStack(mockClient, 'fence-worker-b');
+
+      let releaseWorkerA!: () => void;
+      const workerAGate = new Promise<void>(resolve => {
+        releaseWorkerA = resolve;
+      });
+      let notifyStarted!: () => void;
+      const workerAEnteredNotify = new Promise<void>(resolve => {
+        notifyStarted = resolve;
+      });
+
+      (stackA.notifier as any).notifySyntheticTest = async () => {
+        notifyStarted();
+        await workerAGate;
+        // Simulate Worker A subsequently failing or returning after losing claim
+        throw new Error('Stale Worker A post-claim-loss error');
+      };
+
+      const schedA = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stackA.scheduleService,
+        notificationManager: stackA.notifier,
+        notificationOutbox: stackA.outbox,
+        workerId: 'worker-A-midloss',
+        overdueStallTimeoutMs: 100,
+      });
+      const schedB = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stackB.scheduleService,
+        notificationManager: stackB.notifier,
+        notificationOutbox: stackB.outbox,
+        workerId: 'worker-B-takeover',
+        overdueStallTimeoutMs: 100,
+      });
+
+      const workerAPromise = schedA.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      await workerAEnteredNotify;
+
+      // Age Worker A's claim timestamp beyond stallTimeout so Worker B reclaims & completes the dose
+      const claimedDose = mockClient._store.scheduled_doses.find(d => d.id === 'dose-fence-loss');
+      claimedDose.overdue_processing_started_at = new Date(Date.now() - 5000).toISOString();
+      await schedB.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+
+      const stateAfterB = { ...mockClient._store.scheduled_doses.find(d => d.id === 'dose-fence-loss') };
+      const dispAfterB = { ...mockClient._store.overdue_alert_dispatches.find(d => d.dose_id === 'dose-fence-loss') };
+
+      // Now unblock stale Worker A and await completion
+      releaseWorkerA();
+      await workerAPromise;
+
+      const finalDose = mockClient._store.scheduled_doses.find(d => d.id === 'dose-fence-loss');
+      const finalDisp = mockClient._store.overdue_alert_dispatches.find(d => d.dose_id === 'dose-fence-loss');
+
+      assert(
+        'Test 17: Worker A losing claim while processing cannot overwrite Worker B dispatch or completed dose state',
+        stateAfterB.overdue_alert_state === 'completed' &&
+          dispAfterB.status === 'dispatched' &&
+          finalDose?.overdue_alert_state === 'completed' &&
+          finalDose?.patient_overdue_alert_sent === true &&
+          finalDose?.overdue_worker_id === 'worker-B-takeover' &&
+          finalDisp?.status === 'dispatched'
+      );
+    }
+
+    {
+      // Test 18: Patient confirms dose as taken while overdue worker is active -> dose remains taken and worker is fenced out
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-taken-race',
+        caretakerIds: ['ct-taken-race'],
+      });
+      mockClient._store.medicine_inventory.push({
+        id: 'inv-taken-race',
+        medicine_id: 'med-off-1',
+        patient_id: patientId,
+        current_stock: 15,
+        low_stock_threshold: 3,
+        unit_name: 'tablets',
+        low_stock_alert_sent: false,
+      });
+
+      const stack = buildIsolatedStack(mockClient, 'taken-race');
+      const invSvc = new InventoryService({
+        client: mockClient,
+        notificationManager: stack.notifier,
+        syntheticCapability: testCap,
+      });
+      const doseSvc = new DoseService({
+        client: mockClient,
+        inventoryService: invSvc,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        syntheticCapability: testCap,
+      });
+
+      let releaseWorker!: () => void;
+      const workerGate = new Promise<void>(resolve => {
+        releaseWorker = resolve;
+      });
+      let enteredDispatch!: () => void;
+      const workerEntered = new Promise<void>(resolve => {
+        enteredDispatch = resolve;
+      });
+
+      const origSynth = stack.notifier.notifySyntheticTest.bind(stack.notifier);
+      (stack.notifier as any).notifySyntheticTest = async (p: any, c: any) => {
+        if (p.doseId === 'dose-taken-race' && p.recipientId === patientId) {
+          enteredDispatch();
+          await workerGate;
+        }
+        return origSynth(p, c);
+      };
+
+      const sched = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+        workerId: 'worker-taken-race',
+      });
+
+      const schedPromise = sched.processMedicationChecks({ patientIds: [patientId], syntheticCapability: testCap });
+      await workerEntered;
+
+      // Patient marks dose taken while overdue worker is mid-flight
+      await doseSvc.markAsTaken('dose-taken-race', patientId, 'Taken while scheduler worker active');
+
+      // Resume scheduler worker
+      releaseWorker();
+      await schedPromise;
+
+      const doseAfterRace = mockClient._store.scheduled_doses.find(d => d.id === 'dose-taken-race');
+      const ctOverdueNotifs = mockClient._store.notifications.filter(
+        n => n.recipient_id === 'ct-taken-race' && n.type === 'caretaker_overdue_alert'
+      );
+      const dispPat = mockClient._store.overdue_alert_dispatches.find(
+        d => d.dose_id === 'dose-taken-race' && d.recipient_role === 'patient'
+      );
+
+      assert(
+        'Test 18: Dose confirmed taken while overdue worker active stays "taken", skips remaining caretaker overdue alert, and fences dispatch write',
+        doseAfterRace?.status === 'taken' &&
+          ctOverdueNotifs.length === 0 &&
+          dispPat?.status === 'pending'
+      );
+    }
   } finally {
     const violations = deactivateRealProviderTripwire();
     assert(

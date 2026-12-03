@@ -30,6 +30,10 @@ import {
 import { createMockSupabaseClient } from './helpers/mockSupabaseClient';
 
 export interface CleanupFixturesParams {
+  overdueDispatchIds?: string[];
+  doseIds?: string[];
+  scheduleIds?: string[];
+  medicineIds?: string[];
   deliveryLogIds?: string[];
   notificationIds?: string[];
   authUserId?: string;
@@ -51,37 +55,33 @@ export async function cleanupSyntheticTestFixtures(params: CleanupFixturesParams
   const errors: string[] = [];
   let cleanedCount = 0;
 
-  // 1. Clean up delivery logs
-  if (params.deliveryLogIds && params.deliveryLogIds.length > 0) {
-    for (const logId of params.deliveryLogIds) {
+  async function deleteIds(resourceLabel: string, table: string, ids?: string[]) {
+    if (!ids || ids.length === 0) return;
+    for (const id of ids) {
       try {
-        const { error } = await client.from('notification_delivery_logs').delete().eq('id', logId);
+        const { error } = await client.from(table).delete().eq('id', id);
         if (error) {
-          errors.push(`[RESOURCE: delivery_log] Failed deleting log ${logId}: ${error.message}`);
+          errors.push(`[RESOURCE: ${resourceLabel}] Failed deleting ${id}: ${error.message}`);
         } else {
           cleanedCount++;
         }
       } catch (e: any) {
-        errors.push(`[RESOURCE: delivery_log] Exception deleting log ${logId}: ${e.message}`);
+        errors.push(`[RESOURCE: ${resourceLabel}] Exception deleting ${id}: ${e.message}`);
       }
     }
   }
 
+  // 0. Clean up overdue dispatch / dose / schedule / medicine fixtures if present
+  await deleteIds('overdue_alert_dispatch', 'overdue_alert_dispatches', params.overdueDispatchIds);
+  await deleteIds('scheduled_dose', 'scheduled_doses', params.doseIds);
+  await deleteIds('medication_schedule', 'medication_schedules', params.scheduleIds);
+  await deleteIds('medicine', 'medicines', params.medicineIds);
+
+  // 1. Clean up delivery logs
+  await deleteIds('delivery_log', 'notification_delivery_logs', params.deliveryLogIds);
+
   // 2. Clean up notifications
-  if (params.notificationIds && params.notificationIds.length > 0) {
-    for (const notifId of params.notificationIds) {
-      try {
-        const { error } = await client.from('notifications').delete().eq('id', notifId);
-        if (error) {
-          errors.push(`[RESOURCE: notification] Failed deleting notification ${notifId}: ${error.message}`);
-        } else {
-          cleanedCount++;
-        }
-      } catch (e: any) {
-        errors.push(`[RESOURCE: notification] Exception deleting notification ${notifId}: ${e.message}`);
-      }
-    }
-  }
+  await deleteIds('notification', 'notifications', params.notificationIds);
 
   // 3. Clean up profile and auth user
   if (params.authUserId) {
@@ -122,6 +122,475 @@ export function restoreEnv(key: string, value: string | undefined): void {
     delete process.env[key];
   } else {
     process.env[key] = value;
+  }
+}
+
+export interface LiveGateHandlers {
+  assertPass: (title: string, details?: string) => void;
+  assertFail: (title: string, details?: string) => void;
+  assertIncomplete: (title: string, reason: string) => void;
+  approvedRef: string;
+}
+
+export function evaluateMigrationReleaseGateOutcome(params: {
+  passed: number;
+  failed: number;
+  incomplete: number;
+  isOfflineMode: boolean;
+}): { approved: boolean; exitCode: number; status: 'PASSED' | 'OFFLINE_NOT_LIVE_VERIFIED' | 'FAILED' } {
+  if (params.failed > 0 || params.passed === 0) {
+    return { approved: false, exitCode: 1, status: 'FAILED' };
+  }
+  if (params.isOfflineMode) {
+    return { approved: false, exitCode: 0, status: 'OFFLINE_NOT_LIVE_VERIFIED' };
+  }
+  if (params.incomplete > 0) {
+    return { approved: false, exitCode: 1, status: 'FAILED' };
+  }
+  return { approved: true, exitCode: 0, status: 'PASSED' };
+}
+
+const REQUIRED_SCHEDULED_DOSES_003_COLUMNS = [
+  'overdue_alert_state',
+  'patient_overdue_alert_sent',
+  'overdue_processing_started_at',
+  'overdue_worker_id',
+  'overdue_claim_token',
+  'overdue_last_error',
+] as const;
+
+const REQUIRED_OVERDUE_DISPATCH_003_COLUMNS = [
+  'id',
+  'dose_id',
+  'recipient_id',
+  'recipient_role',
+  'status',
+  'notification_id',
+  'attempts',
+  'last_error',
+  'dispatched_at',
+  'created_at',
+  'updated_at',
+] as const;
+
+/**
+ * Verifies live Supabase schema objects required for migrations 001, 002, and 003.
+ * Never counts local migration files or mock suites as live verification.
+ */
+export async function runLiveSchemaVerificationGate(
+  client: any,
+  handlers: LiveGateHandlers,
+  options?: { isOfflineMode?: boolean; quiet?: boolean }
+): Promise<void> {
+  const { assertPass, assertFail, assertIncomplete, approvedRef } = handlers;
+  const isOfflineMode = Boolean(options?.isOfflineMode);
+  const quiet = Boolean(options?.quiet);
+
+  if (isOfflineMode) {
+    if (!quiet) {
+      console.warn('\n⚠️  [OFFLINE MODE] --offline specified: Live Supabase database checks did NOT execute.');
+      console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 6 INCOMPLETE checks.\n');
+    }
+
+    const offlineReason = 'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)';
+    assertIncomplete('Live Check 5.1: Database/API network reachability', offlineReason);
+    assertIncomplete('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database', offlineReason);
+    assertIncomplete('Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database', offlineReason);
+    assertIncomplete('Live Check 5.5: Migration 003 required columns on scheduled_doses exist on live database', offlineReason);
+    assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', offlineReason);
+    assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', offlineReason);
+    return;
+  }
+
+  let liveNetworkReachable = false;
+  let liveUnreachableReason = '';
+
+  // Check 5.1: Database / API network reachability probe
+  try {
+    const { error: pingErr } = await client
+      .from('notification_delivery_logs')
+      .select('id')
+      .limit(1);
+
+    if (pingErr) {
+      const errCause = (pingErr as any).cause;
+      liveUnreachableReason = errCause?.code
+        ? `${pingErr.message} (${errCause.code})`
+        : pingErr.message || 'Database probe error';
+    } else {
+      liveNetworkReachable = true;
+    }
+  } catch (netErr: any) {
+    const errCause = netErr?.cause;
+    liveUnreachableReason = errCause?.code
+      ? `${netErr.message} (${errCause.code})`
+      : netErr.message || 'Network unreachable';
+  }
+
+  if (!liveNetworkReachable) {
+    if (!quiet) {
+      console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Host "${approvedRef}.supabase.co" could not be reached (${liveUnreachableReason}).`);
+      console.warn(`⚠️  In accordance with MediTrack release policy, unexecuted live database checks are recorded as INCOMPLETE.\n`);
+    }
+
+    const unreachableReason = `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`;
+    assertIncomplete('Live Check 5.1: Database/API network reachability', unreachableReason);
+    assertIncomplete('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database', unreachableReason);
+    assertIncomplete('Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database', unreachableReason);
+    assertIncomplete('Live Check 5.5: Migration 003 required columns on scheduled_doses exist on live database', unreachableReason);
+    assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', unreachableReason);
+    assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', unreachableReason);
+    return;
+  }
+
+  assertPass('Live Check 5.1: Database/API network reachability verified successfully');
+
+  // Check 5.2: Live column existence (002_outbox_idempotency)
+  const { error: colErr } = await client
+    .from('notification_delivery_logs')
+    .select('id, idempotency_key')
+    .limit(1);
+
+  if (!colErr) {
+    assertPass('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database');
+  } else {
+    assertFail('Live Check 5.2: Column existence query failed', colErr.message);
+  }
+
+  // Check 5.3: Actual database uniqueness enforcement on notification_delivery_logs.idempotency_key
+  {
+    const syntheticId = crypto.randomUUID();
+    const syntheticEmail = `synthetic_mig_test_${Date.now()}_${syntheticId.substring(0, 8)}@synthetic.invalid`;
+    const testKey = `test_synthetic_idempotency_${Date.now()}_${crypto.randomUUID()}`;
+
+    let createdAuthUserId = '';
+    let testNotificationId = '';
+    const insertedLogIds: string[] = [];
+
+    try {
+      const { data: userAuth, error: authErr } = await client.auth.admin.createUser({
+        email: syntheticEmail,
+        password: 'Password@123',
+        email_confirm: true,
+        user_metadata: { full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH', role: 'patient' },
+      });
+
+      if (authErr || !userAuth?.user?.id) {
+        throw new Error(`Failed to provision isolated synthetic auth user: ${authErr?.message || 'Missing user'}`);
+      }
+      createdAuthUserId = userAuth.user.id;
+
+      const { error: profErr } = await client.from('profiles').insert({
+        id: createdAuthUserId,
+        email: syntheticEmail,
+        full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH',
+        role: 'patient',
+        timezone: 'Asia/Kolkata',
+      });
+
+      if (profErr) {
+        throw new Error(`Failed to provision isolated synthetic profile: ${profErr.message}`);
+      }
+
+      const { data: notifRow, error: notifErr } = await client
+        .from('notifications')
+        .insert({
+          recipient_id: createdAuthUserId,
+          patient_id: createdAuthUserId,
+          type: 'system',
+          title: '[TEST ONLY - DO NOT DELIVER] Migration Safety Verification',
+          message: '[TEST ONLY] Unique constraint verification probe',
+          severity: 'info',
+          status: 'read',
+          scheduled_for: '2099-01-01T00:00:00.000Z',
+        })
+        .select('id')
+        .single();
+
+      if (notifErr || !notifRow?.id) {
+        throw new Error(`Failed to create fenced test notification: ${notifErr?.message || 'Missing id'}`);
+      }
+      testNotificationId = notifRow.id;
+
+      const liveMigCap = createTrustedSyntheticCapability('migration-safety-live-suite-5');
+      const liveFlags1 = buildTrustedSyntheticOutboxFlags(testKey, testNotificationId, liveMigCap);
+
+      const { data: firstLog, error: firstErr } = await client
+        .from('notification_delivery_logs')
+        .insert({
+          notification_id: testNotificationId,
+          channel: 'email',
+          status: 'simulated_test_mode',
+          idempotency_key: testKey,
+          provider_response: { ...liveFlags1, idempotency_key: testKey },
+        })
+        .select('id')
+        .single();
+
+      if (firstErr || !firstLog?.id) {
+        throw new Error(`First insert with unique idempotency key failed: ${firstErr?.message || 'Missing log id'}`);
+      }
+      insertedLogIds.push(firstLog.id);
+
+      const { data: secondLog, error: secondErr } = await client
+        .from('notification_delivery_logs')
+        .insert({
+          notification_id: testNotificationId,
+          channel: 'email',
+          status: 'simulated_test_mode',
+          idempotency_key: testKey,
+          provider_response: { ...liveFlags1, idempotency_key: testKey },
+        })
+        .select('id')
+        .single();
+
+      if (secondLog?.id) {
+        insertedLogIds.push(secondLog.id);
+      }
+
+      const isUniqueViolation =
+        secondErr &&
+        (secondErr.code === '23505' ||
+          secondErr.message?.includes('duplicate key') ||
+          secondErr.message?.includes('violates unique constraint') ||
+          secondErr.details?.includes('already exists'));
+
+      if (isUniqueViolation) {
+        assertPass('Live Check 5.3: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database');
+      } else {
+        assertFail(
+          'Live Check 5.3: Duplicate idempotency key not rejected by database constraint',
+          secondErr?.message || `Second insert unexpectedly succeeded with log ID ${secondLog?.id}`
+        );
+      }
+    } catch (testErr: any) {
+      assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
+    } finally {
+      const cleanupResult = await cleanupSyntheticTestFixtures({
+        deliveryLogIds: insertedLogIds,
+        notificationIds: testNotificationId ? [testNotificationId] : [],
+        authUserId: createdAuthUserId,
+        client,
+      });
+
+      if (!cleanupResult.success) {
+        if (!quiet) {
+          console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupResult.errors.join('\n')}\n`);
+        }
+        assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupResult.errors.join('; '));
+      } else if (cleanupResult.cleanedCount > 0) {
+        assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
+      }
+    }
+  }
+
+  // Check 5.5: Mandatory read-only schema inspection of scheduled_doses Migration 003 columns
+  let scheduledDoses003Ok = false;
+  const { error: sched003Err } = await client
+    .from('scheduled_doses')
+    .select(`id, ${REQUIRED_SCHEDULED_DOSES_003_COLUMNS.join(', ')}`)
+    .limit(1);
+
+  if (!sched003Err) {
+    scheduledDoses003Ok = true;
+    assertPass(
+      `Live Check 5.5: All ${REQUIRED_SCHEDULED_DOSES_003_COLUMNS.length} migration 003 columns exist on scheduled_doses`
+    );
+  } else {
+    const missingCols: string[] = [];
+    for (const col of REQUIRED_SCHEDULED_DOSES_003_COLUMNS) {
+      const { error: singleColErr } = await client.from('scheduled_doses').select(col).limit(1);
+      if (singleColErr) {
+        missingCols.push(`${col} (${singleColErr.message})`);
+      }
+    }
+    assertFail(
+      'Live Check 5.5: Migration 003 columns missing or unreadable on live public.scheduled_doses',
+      missingCols.length > 0 ? missingCols.join('; ') : sched003Err.message
+    );
+  }
+
+  // Check 5.6: Mandatory read-only schema inspection of public.overdue_alert_dispatches table & columns
+  let overdueTable003Ok = false;
+  const { error: dispTableErr } = await client
+    .from('overdue_alert_dispatches')
+    .select(REQUIRED_OVERDUE_DISPATCH_003_COLUMNS.join(', '))
+    .limit(1);
+
+  if (!dispTableErr) {
+    overdueTable003Ok = true;
+    assertPass(
+      'Live Check 5.6: Table public.overdue_alert_dispatches and all required columns exist on live database'
+    );
+  } else {
+    assertFail(
+      'Live Check 5.6: Migration 003 table public.overdue_alert_dispatches or required columns missing on live database',
+      dispTableErr.message
+    );
+  }
+
+  // Check 5.7: Unique constraint uq_overdue_dose_recipient_role on (dose_id, recipient_id, recipient_role)
+  if (!scheduledDoses003Ok || !overdueTable003Ok) {
+    assertFail(
+      'Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role cannot be verified (migration 003 schema missing on live database)',
+      'Apply migration 003_overdue_alert_reliability.sql to the target database'
+    );
+    return;
+  }
+
+  {
+    const syntheticId = crypto.randomUUID();
+    const syntheticEmail = `synthetic_003_test_${Date.now()}_${syntheticId.substring(0, 8)}@synthetic.invalid`;
+    let createdAuthUserId = '';
+    const medicineIds: string[] = [];
+    const scheduleIds: string[] = [];
+    const doseIds: string[] = [];
+    const overdueDispatchIds: string[] = [];
+
+    try {
+      const { data: userAuth, error: authErr } = await client.auth.admin.createUser({
+        email: syntheticEmail,
+        password: 'Password@123',
+        email_confirm: true,
+        user_metadata: { full_name: 'SYNTHETIC_003_CONSTRAINT_PROBE', role: 'patient' },
+      });
+      if (authErr || !userAuth?.user?.id) {
+        throw new Error(`Failed provisioning synthetic user for 003 probe: ${authErr?.message || 'Missing user id'}`);
+      }
+      createdAuthUserId = userAuth.user.id;
+
+      const { error: profErr } = await client.from('profiles').insert({
+        id: createdAuthUserId,
+        email: syntheticEmail,
+        full_name: 'SYNTHETIC_003_CONSTRAINT_PROBE',
+        role: 'patient',
+        timezone: 'Asia/Kolkata',
+      });
+      if (profErr) throw new Error(`Failed provisioning synthetic profile for 003 probe: ${profErr.message}`);
+
+      const today = new Date().toISOString().split('T')[0];
+      const { data: med, error: medErr } = await client
+        .from('medicines')
+        .insert({
+          patient_id: createdAuthUserId,
+          name: `[SYNTHETIC-003-PROBE] ${syntheticId.substring(0, 8)}`,
+          medicine_type: 'tablet',
+          prescribed_dosage: '10mg',
+          units_per_intake: 1,
+          frequency: 'once_daily',
+          food_timing: 'after_food',
+          start_date: today,
+          status: 'active',
+        })
+        .select('id')
+        .single();
+      if (medErr || !med?.id) throw new Error(`Failed provisioning synthetic medicine for 003 probe: ${medErr?.message}`);
+      medicineIds.push(med.id);
+
+      const { data: sched, error: schedErr } = await client
+        .from('medication_schedules')
+        .insert({
+          medicine_id: med.id,
+          patient_id: createdAuthUserId,
+          scheduled_time: '09:00:00',
+          dose_quantity: 1,
+          grace_period_minutes: 30,
+          is_active: true,
+        })
+        .select('id')
+        .single();
+      if (schedErr || !sched?.id) throw new Error(`Failed provisioning synthetic schedule for 003 probe: ${schedErr?.message}`);
+      scheduleIds.push(sched.id);
+
+      const { data: dose, error: doseErr } = await client
+        .from('scheduled_doses')
+        .insert({
+          schedule_id: sched.id,
+          medicine_id: med.id,
+          patient_id: createdAuthUserId,
+          scheduled_date: today,
+          scheduled_time: '09:00:00',
+          scheduled_timestamp: new Date(Date.now() - 3600000).toISOString(),
+          grace_period_expires_at: new Date(Date.now() - 1800000).toISOString(),
+          dose_quantity: 1,
+          status: 'overdue',
+        })
+        .select('id')
+        .single();
+      if (doseErr || !dose?.id) throw new Error(`Failed provisioning synthetic dose for 003 probe: ${doseErr?.message}`);
+      doseIds.push(dose.id);
+
+      const { data: firstDisp, error: firstDispErr } = await client
+        .from('overdue_alert_dispatches')
+        .insert({
+          dose_id: dose.id,
+          recipient_id: createdAuthUserId,
+          recipient_role: 'patient',
+          status: 'pending',
+          attempts: 0,
+        })
+        .select('id')
+        .single();
+
+      if (firstDispErr || !firstDisp?.id) {
+        throw new Error(`First overdue_alert_dispatches insert failed: ${firstDispErr?.message || 'Missing id'}`);
+      }
+      overdueDispatchIds.push(firstDisp.id);
+
+      const { data: dupDisp, error: dupDispErr } = await client
+        .from('overdue_alert_dispatches')
+        .insert({
+          dose_id: dose.id,
+          recipient_id: createdAuthUserId,
+          recipient_role: 'patient',
+          status: 'pending',
+          attempts: 0,
+        })
+        .select('id')
+        .single();
+
+      if (dupDisp?.id) {
+        overdueDispatchIds.push(dupDisp.id);
+      }
+
+      const isUniqueViolation =
+        dupDispErr &&
+        (dupDispErr.code === '23505' ||
+          dupDispErr.message?.includes('duplicate key') ||
+          dupDispErr.message?.includes('violates unique constraint') ||
+          dupDispErr.message?.includes('uq_overdue_dose_recipient_role'));
+
+      if (isUniqueViolation) {
+        assertPass(
+          'Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role rejects duplicate (dose_id, recipient_id, recipient_role) with code 23505'
+        );
+      } else {
+        assertFail(
+          'Live Check 5.7: Duplicate (dose_id, recipient_id, recipient_role) was NOT rejected by unique constraint',
+          dupDispErr?.message || `Second insert unexpectedly succeeded with id ${dupDisp?.id}`
+        );
+      }
+    } catch (probeErr: any) {
+      assertFail('Live Check 5.7: Failed verifying uq_overdue_dose_recipient_role on live database', probeErr.message);
+    } finally {
+      const cleanup003 = await cleanupSyntheticTestFixtures({
+        overdueDispatchIds,
+        doseIds,
+        scheduleIds,
+        medicineIds,
+        authUserId: createdAuthUserId,
+        client,
+      });
+
+      if (!cleanup003.success) {
+        if (!quiet) {
+          console.error(`\n🚨 [CLEANUP FAILURE] 003 probe fixture cleanup failed:\n${cleanup003.errors.join('\n')}\n`);
+        }
+        assertFail('Live Check 5.8: Migration 003 probe fixture cleanup failed', cleanup003.errors.join('; '));
+      } else if (cleanup003.cleanedCount > 0) {
+        assertPass('Live Check 5.8: Migration 003 probe fixtures cleaned up completely with zero errors');
+      }
+    }
   }
 }
 
@@ -1082,207 +1551,15 @@ async function runMigrationSafetyTests() {
   }
 
   // =========================================================================
-  // SUITE 5: Live Database Verification (Strict Isolation & Status Partitioning)
+  // SUITE 5: Live Database Verification (001, 002, and 003 Release Gate)
   // =========================================================================
-  console.log('\n--- SUITE 5: Live Database Verification (Network, Columns, Constraints) ---');
+  console.log('\n--- SUITE 5: Live Database Verification (Network, Columns, Constraints, 003 Schema) ---');
 
-  let liveNetworkReachable = false;
-  let liveUnreachableReason = '';
-
-  if (isOfflineMode) {
-    console.warn('\n⚠️  [OFFLINE MODE] --offline specified: Live Supabase database checks did NOT execute.');
-    console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 3 INCOMPLETE checks.\n');
-
-    assertIncomplete(
-      'Live Check 5.1: Database/API network reachability',
-      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
-    );
-    assertIncomplete(
-      'Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database',
-      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
-    );
-    assertIncomplete(
-      'Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database',
-      'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)'
-    );
-  } else {
-    // Check 5.1: Database / API network reachability probe
-    try {
-      const { error: pingErr } = await supabaseAdmin
-        .from('notification_delivery_logs')
-        .select('id')
-        .limit(1);
-
-      if (pingErr) {
-        const errCause = (pingErr as any).cause;
-        liveUnreachableReason = errCause?.code
-          ? `${pingErr.message} (${errCause.code})`
-          : pingErr.message || 'Database probe error';
-      } else {
-        liveNetworkReachable = true;
-      }
-    } catch (netErr: any) {
-      const errCause = netErr?.cause;
-      liveUnreachableReason = errCause?.code
-        ? `${netErr.message} (${errCause.code})`
-        : netErr.message || 'Network unreachable';
-    }
-
-    if (liveNetworkReachable) {
-      assertPass('Live Check 5.1: Database/API network reachability verified successfully');
-
-      // Check 5.2: Live column existence
-      const { error: colErr } = await supabaseAdmin
-        .from('notification_delivery_logs')
-        .select('id, idempotency_key')
-        .limit(1);
-
-      if (!colErr) {
-        assertPass('Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database');
-      } else {
-        assertFail('Live Check 5.2: Column existence query failed', colErr.message);
-      }
-
-      // Check 5.3: Actual database uniqueness enforcement with STRICT SYNTHETIC FIXTURES
-      const syntheticId = crypto.randomUUID();
-      const syntheticEmail = `synthetic_mig_test_${Date.now()}_${syntheticId.substring(0, 8)}@synthetic.invalid`;
-      const testKey = `test_synthetic_idempotency_${Date.now()}_${crypto.randomUUID()}`;
-
-      let createdAuthUserId = '';
-      let testNotificationId = '';
-      const insertedLogIds: string[] = [];
-
-      try {
-        const { data: userAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
-          email: syntheticEmail,
-          password: 'Password@123',
-          email_confirm: true,
-          user_metadata: { full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH', role: 'patient' }
-        });
-
-        if (authErr || !userAuth?.user?.id) {
-          throw new Error(`Failed to provision isolated synthetic auth user: ${authErr?.message}`);
-        }
-        createdAuthUserId = userAuth.user.id;
-
-        const { error: profErr } = await supabaseAdmin.from('profiles').insert({
-          id: createdAuthUserId,
-          email: syntheticEmail,
-          full_name: 'SYNTHETIC_TEST_PATIENT_DO_NOT_DISPATCH',
-          role: 'patient',
-          timezone: 'Asia/Kolkata'
-        });
-
-        if (profErr) {
-          throw new Error(`Failed to provision isolated synthetic profile: ${profErr.message}`);
-        }
-
-        const { data: notifRow, error: notifErr } = await supabaseAdmin
-          .from('notifications')
-          .insert({
-            recipient_id: createdAuthUserId,
-            patient_id: createdAuthUserId,
-            type: 'system',
-            title: '[TEST ONLY - DO NOT DELIVER] Migration Safety Verification',
-            message: '[TEST ONLY] Unique constraint verification probe',
-            severity: 'info',
-            status: 'read',
-            scheduled_for: '2099-01-01T00:00:00.000Z'
-          })
-          .select('id')
-          .single();
-
-        if (notifErr || !notifRow) {
-          throw new Error(`Failed to create fenced test notification: ${notifErr?.message}`);
-        }
-        testNotificationId = notifRow.id;
-
-        const liveMigCap = createTrustedSyntheticCapability('migration-safety-live-suite-5');
-        const liveFlags1 = buildTrustedSyntheticOutboxFlags(testKey, testNotificationId, liveMigCap);
-
-        const { data: firstLog, error: firstErr } = await supabaseAdmin
-          .from('notification_delivery_logs')
-          .insert({
-            notification_id: testNotificationId,
-            channel: 'email',
-            status: 'simulated_test_mode',
-            idempotency_key: testKey,
-            provider_response: { ...liveFlags1, idempotency_key: testKey }
-          })
-          .select('id')
-          .single();
-
-        if (firstErr || !firstLog?.id) {
-          throw new Error(`First insert with unique idempotency key failed: ${firstErr?.message}`);
-        }
-        insertedLogIds.push(firstLog.id);
-
-        const { data: secondLog, error: secondErr } = await supabaseAdmin
-          .from('notification_delivery_logs')
-          .insert({
-            notification_id: testNotificationId,
-            channel: 'email',
-            status: 'simulated_test_mode',
-            idempotency_key: testKey,
-            provider_response: { ...liveFlags1, idempotency_key: testKey }
-          })
-          .select('id')
-          .single();
-
-        if (secondLog?.id) {
-          insertedLogIds.push(secondLog.id);
-        }
-
-        const isUniqueViolation =
-          secondErr &&
-          (secondErr.code === '23505' ||
-            secondErr.message.includes('duplicate key') ||
-            secondErr.message.includes('violates unique constraint') ||
-            secondErr.details?.includes('already exists'));
-
-        if (isUniqueViolation) {
-          assertPass('Live Check 5.3: PostgreSQL rejects duplicate idempotency_key with code 23505 on live database');
-        } else {
-          assertFail(
-            'Live Check 5.3: Duplicate idempotency key not rejected by database constraint',
-            secondErr?.message || `Second insert unexpectedly succeeded with log ID ${secondLog?.id}`
-          );
-        }
-      } catch (testErr: any) {
-        assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
-      } finally {
-        const cleanupResult = await cleanupSyntheticTestFixtures({
-          deliveryLogIds: insertedLogIds,
-          notificationIds: testNotificationId ? [testNotificationId] : [],
-          authUserId: createdAuthUserId,
-          client: supabaseAdmin,
-        });
-
-        if (!cleanupResult.success) {
-          console.error(`\n🚨 [CLEANUP FAILURE] Synthetic fixture cleanup failed for resources:\n${cleanupResult.errors.join('\n')}\n`);
-          assertFail('Live Check 5.4: Synthetic test fixture cleanup failed', cleanupResult.errors.join('; '));
-        } else if (cleanupResult.cleanedCount > 0) {
-          assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
-        }
-      }
-    } else {
-      console.warn(`\n⚠️  [LIVE DATABASE UNAVAILABLE] Host "${approvedRef}.supabase.co" could not be reached (${liveUnreachableReason}).`);
-      console.warn(`⚠️  In accordance with MediTrack release policy, unexecuted live database checks are recorded as INCOMPLETE.\n`);
-
-      assertIncomplete(
-        'Live Check 5.1: Database/API network reachability',
-        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
-      );
-      assertIncomplete(
-        'Live Check 5.2: Column notification_delivery_logs.idempotency_key exists on live database',
-        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
-      );
-      assertIncomplete(
-        'Live Check 5.3: Actual database uniqueness enforcement with code 23505 on live database',
-        `Live Supabase host ${approvedRef}.supabase.co is unreachable (${liveUnreachableReason})`
-      );
-    }
-  }
+  await runLiveSchemaVerificationGate(
+    supabaseAdmin,
+    { assertPass, assertFail, assertIncomplete, approvedRef },
+    { isOfflineMode }
+  );
 
   // =========================================================================
   // SUITE 6: Automated Test Cleanup Hardening & Notification Dispatch Isolation
@@ -1820,6 +2097,89 @@ async function runMigrationSafetyTests() {
     }
   }
 
+  // Test 6.11: Regression test - simulated database with 001/002 present but 003 absent CANNOT pass release gate
+  {
+    const baseSimClient = createMockSupabaseClient();
+    const simNo003Client: any = {
+      from: (table: string) => {
+        if (table === 'scheduled_doses') {
+          return {
+            select: () => ({
+              limit: async () => ({
+                data: null,
+                error: { code: '42703', message: 'column scheduled_doses.overdue_alert_state does not exist' },
+              }),
+            }),
+          };
+        }
+        if (table === 'overdue_alert_dispatches') {
+          return {
+            select: () => ({
+              limit: async () => ({
+                data: null,
+                error: {
+                  code: 'PGRST205',
+                  message: "Could not find the table 'public.overdue_alert_dispatches' in the schema cache",
+                },
+              }),
+            }),
+          };
+        }
+        return baseSimClient.from(table);
+      },
+      auth: {
+        admin: {
+          createUser: async () => ({ data: { user: { id: 'sim-003-absent-user' } }, error: null }),
+          deleteUser: async () => ({ error: null }),
+        },
+      },
+    };
+
+    let simPassed = 0;
+    let simFailed = 0;
+    let simIncomplete = 0;
+    const simFailures: string[] = [];
+
+    await runLiveSchemaVerificationGate(
+      simNo003Client,
+      {
+        approvedRef,
+        assertPass: () => {
+          simPassed++;
+        },
+        assertFail: (title: string) => {
+          simFailed++;
+          simFailures.push(title);
+        },
+        assertIncomplete: () => {
+          simIncomplete++;
+        },
+      },
+      { isOfflineMode: false, quiet: true }
+    );
+
+    const simOutcome = evaluateMigrationReleaseGateOutcome({
+      passed: simPassed,
+      failed: simFailed,
+      incomplete: simIncomplete,
+      isOfflineMode: false,
+    });
+
+    const missing003Detected =
+      simFailures.some(f => f.includes('Live Check 5.5')) &&
+      simFailures.some(f => f.includes('Live Check 5.6')) &&
+      simFailures.some(f => f.includes('Live Check 5.7'));
+
+    if (!simOutcome.approved && simOutcome.exitCode === 1 && simFailed >= 3 && missing003Detected) {
+      assertPass('Release Gate 6.11: Database missing migration 003 fails release gate (cannot report success even when 001/002 pass)');
+    } else {
+      assertFail(
+        'Release Gate 6.11: Missing migration 003 gate regression check failed',
+        JSON.stringify({ simPassed, simFailed, simIncomplete, simOutcome, simFailures })
+      );
+    }
+  }
+
   // =========================================================================
   // SUMMARY
   // =========================================================================
@@ -1830,19 +2190,26 @@ async function runMigrationSafetyTests() {
   console.log(` INCOMPLETE: ${incomplete}`);
   console.log('========================================================================');
 
-  if (failed > 0 || passed === 0) {
+  const releaseGateVerdict = evaluateMigrationReleaseGateOutcome({
+    passed,
+    failed,
+    incomplete,
+    isOfflineMode,
+  });
+
+  if (releaseGateVerdict.status === 'FAILED' && failed > 0) {
     console.error(`\n❌ [RELEASE GATE FAILED] Migration safety verification failed with ${failed} failure(s) and ${incomplete} incomplete check(s).\n`);
     process.exit(1);
-  } else if (isOfflineMode) {
+  } else if (releaseGateVerdict.status === 'OFFLINE_NOT_LIVE_VERIFIED') {
     console.warn(`\n⚠️  OFFLINE CHECKS PASSED — NOT LIVE-VERIFIED (${incomplete} live database check(s) INCOMPLETE).`);
     console.warn(`⚠️  Live Supabase checks did NOT execute (--offline). Release gate is NOT satisfied.\n`);
     process.exit(0);
-  } else if (incomplete > 0) {
+  } else if (releaseGateVerdict.status === 'FAILED') {
     console.error(`\n❌ [RELEASE GATE FAILED] ${incomplete} mandatory live database check(s) are INCOMPLETE (NOT PASSED).`);
     console.error(`❌ Release gate requires live Supabase verification when online. Re-run when the approved test host is reachable (or run test:migration:offline for offline-only checks).\n`);
     process.exit(1);
   } else {
-    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks passed.\n`);
+    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks (001, 002, 003) passed.\n`);
     process.exit(0);
   }
 }

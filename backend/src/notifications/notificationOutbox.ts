@@ -535,7 +535,7 @@ export class NotificationOutbox {
   async processPendingForNotification(
     notificationId: string,
     providers: Map<string, NotificationProvider>
-  ): Promise<{ processed: number; successful: number; failed: number }> {
+  ): Promise<{ processed: number; successful: number; failed: number; error?: string }> {
     for (const provider of providers.values()) {
       this.assertSafeProviderForOutbox(provider);
     }
@@ -564,7 +564,11 @@ export class NotificationOutbox {
       .eq('notification_id', notificationId)
       .eq('status', 'pending');
 
-    if (error || !pendingLogs || pendingLogs.length === 0) {
+    if (error) {
+      return { processed: 0, successful: 0, failed: 0, error: error.message };
+    }
+
+    if (!pendingLogs || pendingLogs.length === 0) {
       return { processed: 0, successful: 0, failed: 0 };
     }
 
