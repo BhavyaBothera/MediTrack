@@ -300,6 +300,128 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
 
   return {
     from: (tableName: string) => createTableQuery(tableName),
+    rpc: async (
+      fnName: string,
+      params: Record<string, any> = {}
+    ): Promise<{ data: any; error: any }> => {
+      if (fnName !== 'fenced_update_overdue_dispatch') {
+        return {
+          data: null,
+          error: {
+            code: 'PGRST202',
+            message: `Could not find the function public.${fnName} in the schema cache`,
+          },
+        };
+      }
+
+      const {
+        p_dose_id,
+        p_claim_token,
+        p_dispatch_id,
+        p_status,
+        p_notification_id = null,
+        p_attempts = 0,
+        p_last_error = null,
+        p_dispatched_at = null,
+      } = params || {};
+
+      if (!p_dose_id || !p_dispatch_id || !p_status) {
+        return {
+          data: null,
+          error: {
+            code: '22004',
+            message: 'p_dose_id, p_dispatch_id, and p_status are required',
+          },
+        };
+      }
+
+      if (!['pending', 'dispatched', 'failed'].includes(p_status)) {
+        return {
+          data: null,
+          error: {
+            code: '22023',
+            message: `Invalid overdue_alert_dispatches status: ${p_status}`,
+          },
+        };
+      }
+
+      const doses: any[] = store.scheduled_doses || [];
+      const dose = doses.find((r: any) => r.id === p_dose_id);
+
+      if (!p_claim_token || String(p_claim_token).trim() === '') {
+        return {
+          data: [
+            {
+              fenced_out: true,
+              rows_updated: 0,
+              current_dose_status: dose ? dose.status : null,
+              updated_dispatch: null,
+            },
+          ],
+          error: null,
+        };
+      }
+
+      if (!dose || dose.status !== 'overdue' || dose.overdue_claim_token !== p_claim_token) {
+        return {
+          data: [
+            {
+              fenced_out: true,
+              rows_updated: 0,
+              current_dose_status: dose ? dose.status : null,
+              updated_dispatch: null,
+            },
+          ],
+          error: null,
+        };
+      }
+
+      const dispatches: any[] = store.overdue_alert_dispatches || [];
+      const dispatchIdx = dispatches.findIndex(
+        (r: any) => r.id === p_dispatch_id && r.dose_id === p_dose_id
+      );
+
+      if (dispatchIdx === -1) {
+        return {
+          data: [
+            {
+              fenced_out: false,
+              rows_updated: 0,
+              current_dose_status: dose.status,
+              updated_dispatch: null,
+            },
+          ],
+          error: null,
+        };
+      }
+
+      const currentRow = dispatches[dispatchIdx];
+      const updatedRow = {
+        ...currentRow,
+        status: p_status,
+        notification_id: p_notification_id ?? currentRow.notification_id ?? null,
+        attempts: p_attempts ?? currentRow.attempts,
+        last_error: p_last_error ?? null,
+        dispatched_at:
+          p_status === 'dispatched'
+            ? p_dispatched_at ?? currentRow.dispatched_at ?? new Date().toISOString()
+            : currentRow.dispatched_at,
+        updated_at: new Date().toISOString(),
+      };
+      dispatches[dispatchIdx] = updatedRow;
+
+      return {
+        data: [
+          {
+            fenced_out: false,
+            rows_updated: 1,
+            current_dose_status: dose.status,
+            updated_dispatch: { ...updatedRow },
+          },
+        ],
+        error: null,
+      };
+    },
     auth: {
       admin: {
         deleteUser: async (_id: string) => ({ error: null }),

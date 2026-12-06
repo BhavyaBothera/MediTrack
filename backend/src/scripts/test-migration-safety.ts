@@ -189,7 +189,7 @@ export async function runLiveSchemaVerificationGate(
   if (isOfflineMode) {
     if (!quiet) {
       console.warn('\n⚠️  [OFFLINE MODE] --offline specified: Live Supabase database checks did NOT execute.');
-      console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 6 INCOMPLETE checks.\n');
+      console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 7 INCOMPLETE checks.\n');
     }
 
     const offlineReason = 'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)';
@@ -199,6 +199,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.5: Migration 003 required columns on scheduled_doses exist on live database', offlineReason);
     assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', offlineReason);
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', offlineReason);
+    assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', offlineReason);
     return;
   }
 
@@ -240,6 +241,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.5: Migration 003 required columns on scheduled_doses exist on live database', unreachableReason);
     assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', unreachableReason);
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', unreachableReason);
+    assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', unreachableReason);
     return;
   }
 
@@ -435,6 +437,10 @@ export async function runLiveSchemaVerificationGate(
       'Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role cannot be verified (migration 003 schema missing on live database)',
       'Apply migration 003_overdue_alert_reliability.sql to the target database'
     );
+    assertFail(
+      'Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch cannot be verified (migration 003 schema missing on live database)',
+      'Apply migrations 003_overdue_alert_reliability.sql and 004_overdue_dispatch_atomic_fencing.sql to the target database'
+    );
     return;
   }
 
@@ -446,6 +452,7 @@ export async function runLiveSchemaVerificationGate(
     const scheduleIds: string[] = [];
     const doseIds: string[] = [];
     const overdueDispatchIds: string[] = [];
+    let checked004Rpc = false;
 
     try {
       const { data: userAuth, error: authErr } = await client.auth.admin.createUser({
@@ -570,8 +577,87 @@ export async function runLiveSchemaVerificationGate(
           dupDispErr?.message || `Second insert unexpectedly succeeded with id ${dupDisp?.id}`
         );
       }
+
+      // Check 5.9: Migration 004 atomic claim-fencing RPC exists and rejects stale tokens on live DB
+      const activeClaimToken = `probe_claim_active_${syntheticId.substring(0, 8)}`;
+      const staleClaimToken = `probe_claim_stale_${syntheticId.substring(0, 8)}`;
+      const { error: claimSeedErr } = await client
+        .from('scheduled_doses')
+        .update({ overdue_claim_token: activeClaimToken })
+        .eq('id', dose.id);
+
+      checked004Rpc = true;
+      if (claimSeedErr) {
+        assertFail('Live Check 5.9: Failed seeding active claim token for RPC fencing probe', claimSeedErr.message);
+      } else {
+        const { data: staleData, error: staleRpcErr } = await client.rpc(
+          'fenced_update_overdue_dispatch',
+          {
+            p_dose_id: dose.id,
+            p_claim_token: staleClaimToken,
+            p_dispatch_id: firstDisp.id,
+            p_status: 'dispatched',
+            p_attempts: 99,
+            p_last_error: null,
+            p_dispatched_at: new Date().toISOString(),
+          }
+        );
+
+        if (staleRpcErr) {
+          assertFail(
+            'Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch missing or failed on live database',
+            staleRpcErr.message
+          );
+        } else {
+          const staleRow = Array.isArray(staleData) ? staleData[0] : staleData;
+          const { data: postStaleDisp } = await client
+            .from('overdue_alert_dispatches')
+            .select('status')
+            .eq('id', firstDisp.id)
+            .single();
+
+          const { data: activeData, error: activeRpcErr } = await client.rpc(
+            'fenced_update_overdue_dispatch',
+            {
+              p_dose_id: dose.id,
+              p_claim_token: activeClaimToken,
+              p_dispatch_id: firstDisp.id,
+              p_status: 'dispatched',
+              p_attempts: 1,
+              p_last_error: null,
+              p_dispatched_at: new Date().toISOString(),
+            }
+          );
+          const activeRow = Array.isArray(activeData) ? activeData[0] : activeData;
+
+          if (
+            !activeRpcErr &&
+            staleRow?.fenced_out === true &&
+            staleRow?.rows_updated === 0 &&
+            postStaleDisp?.status === 'pending' &&
+            activeRow?.fenced_out === false &&
+            activeRow?.rows_updated === 1 &&
+            activeRow?.updated_dispatch?.status === 'dispatched'
+          ) {
+            assertPass(
+              'Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch exists and enforces atomic claim fencing on live database'
+            );
+          } else {
+            assertFail(
+              'Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch failed atomic fencing verification',
+              JSON.stringify({ staleRow, postStaleDisp, activeRpcErr: activeRpcErr?.message, activeRow })
+            );
+          }
+        }
+      }
     } catch (probeErr: any) {
       assertFail('Live Check 5.7: Failed verifying uq_overdue_dose_recipient_role on live database', probeErr.message);
+      if (!checked004Rpc) {
+        assertFail(
+          'Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch could not be verified due to probe failure',
+          probeErr.message
+        );
+      }
     } finally {
       const cleanup003 = await cleanupSyntheticTestFixtures({
         overdueDispatchIds,
@@ -1322,9 +1408,10 @@ async function runMigrationSafetyTests() {
   if (
     files.includes('001_initial_schema.sql') &&
     files.includes('002_outbox_idempotency.sql') &&
-    files.includes('003_overdue_alert_reliability.sql')
+    files.includes('003_overdue_alert_reliability.sql') &&
+    files.includes('004_overdue_dispatch_atomic_fencing.sql')
   ) {
-    assertPass('SQL Guard 3.6: Migrations directory contains 001, 002, and 003');
+    assertPass('SQL Guard 3.6: Migrations directory contains 001, 002, 003, and 004');
   } else {
     assertFail('SQL Guard 3.6: Migrations directory files check', `Found files: ${files.join(', ')}`);
   }
@@ -1404,9 +1491,10 @@ async function runMigrationSafetyTests() {
     initialSummary.applied === files.length &&
     initialSummary.appliedVersions.includes('001') &&
     initialSummary.appliedVersions.includes('002') &&
-    initialSummary.appliedVersions.includes('003')
+    initialSummary.appliedVersions.includes('003') &&
+    initialSummary.appliedVersions.includes('004')
   ) {
-    assertPass(`Checksum 4.1: Initial run applies all ${files.length} migrations (001, 002, 003)`);
+    assertPass(`Checksum 4.1: Initial run applies all ${files.length} migrations (001, 002, 003, 004)`);
   } else {
     assertFail('Checksum 4.1: Initial run application', `Applied: ${initialSummary.appliedVersions.join(', ')}`);
   }
@@ -1414,7 +1502,8 @@ async function runMigrationSafetyTests() {
   if (
     mockClient.schemaMigrations.has('001') &&
     mockClient.schemaMigrations.has('002') &&
-    mockClient.schemaMigrations.has('003')
+    mockClient.schemaMigrations.has('003') &&
+    mockClient.schemaMigrations.has('004')
   ) {
     assertPass('Checksum 4.2: public.schema_migrations recorded all versions with checksums');
   } else {
@@ -2180,6 +2269,68 @@ async function runMigrationSafetyTests() {
     }
   }
 
+  // Test 6.12: Regression test - simulated database with 001/002/003 present but 004 RPC absent CANNOT pass release gate
+  {
+    const baseSimClient = createMockSupabaseClient();
+    const simNo004Client: any = {
+      ...baseSimClient,
+      rpc: async (fnName: string) => ({
+        data: null,
+        error: {
+          code: 'PGRST202',
+          message: `Could not find the function public.${fnName} in the schema cache`,
+        },
+      }),
+      auth: {
+        admin: {
+          createUser: async () => ({ data: { user: { id: crypto.randomUUID() } }, error: null }),
+          deleteUser: async () => ({ error: null }),
+        },
+      },
+    };
+
+    let sim004Passed = 0;
+    let sim004Failed = 0;
+    let sim004Incomplete = 0;
+    const sim004Failures: string[] = [];
+
+    await runLiveSchemaVerificationGate(
+      simNo004Client,
+      {
+        approvedRef,
+        assertPass: () => {
+          sim004Passed++;
+        },
+        assertFail: (title: string) => {
+          sim004Failed++;
+          sim004Failures.push(title);
+        },
+        assertIncomplete: () => {
+          sim004Incomplete++;
+        },
+      },
+      { isOfflineMode: false, quiet: true }
+    );
+
+    const sim004Outcome = evaluateMigrationReleaseGateOutcome({
+      passed: sim004Passed,
+      failed: sim004Failed,
+      incomplete: sim004Incomplete,
+      isOfflineMode: false,
+    });
+
+    const missing004Detected = sim004Failures.some(f => f.includes('Live Check 5.9'));
+
+    if (!sim004Outcome.approved && sim004Outcome.exitCode === 1 && sim004Failed === 1 && missing004Detected) {
+      assertPass('Release Gate 6.12: Database missing migration 004 RPC fails release gate even when 001/002/003 pass');
+    } else {
+      assertFail(
+        'Release Gate 6.12: Missing migration 004 gate regression check failed',
+        JSON.stringify({ sim004Passed, sim004Failed, sim004Incomplete, sim004Outcome, sim004Failures })
+      );
+    }
+  }
+
   // =========================================================================
   // SUMMARY
   // =========================================================================
@@ -2209,7 +2360,7 @@ async function runMigrationSafetyTests() {
     console.error(`❌ Release gate requires live Supabase verification when online. Re-run when the approved test host is reachable (or run test:migration:offline for offline-only checks).\n`);
     process.exit(1);
   } else {
-    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks (001, 002, 003) passed.\n`);
+    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks (001, 002, 003, 004) passed.\n`);
     process.exit(0);
   }
 }

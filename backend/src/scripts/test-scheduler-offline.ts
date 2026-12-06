@@ -1045,8 +1045,24 @@ async function runOfflineSchedulerSuite() {
       shouldFailUpdate: (fields: any) => string | null
     ) {
       const baseFrom = mockClient.from.bind(mockClient);
+      const baseRpc = mockClient.rpc.bind(mockClient);
       return {
         ...mockClient,
+        rpc: async (fnName: string, params: Record<string, any> = {}) => {
+          if (fnName === 'fenced_update_overdue_dispatch') {
+            const errMsg = shouldFailUpdate({
+              status: params.p_status,
+              notification_id: params.p_notification_id,
+              attempts: params.p_attempts,
+              last_error: params.p_last_error,
+              dispatched_at: params.p_dispatched_at,
+            });
+            if (errMsg) {
+              return { data: null, error: { code: 'XX000', message: errMsg } };
+            }
+          }
+          return baseRpc(fnName, params);
+        },
         from: (table: string) => {
           const qb = baseFrom(table);
           if (table === 'overdue_alert_dispatches') {
@@ -1393,6 +1409,277 @@ async function runOfflineSchedulerSuite() {
           ctOverdueNotifs.length === 0 &&
           dispPat?.status === 'pending'
       );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 19 - TEST 21: Atomic DB Claim-Fencing RPC TOCTOU Prevention
+    // -------------------------------------------------------------------------
+    console.log('\n--- Tests 19-21: Atomic RPC Claim-Fencing Against TOCTOU Races ---');
+    {
+      // Test 19: Deterministic TOCTOU race — Worker A passes entry/pre-dispatch ownership checks,
+      // pauses at RPC DB persistence -> Worker B reclaims & completes without duplicates -> Worker A stale RPC rejected
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-toctou-19',
+        caretakerIds: ['ct-toctou-19'],
+      });
+
+      let releaseRpcA!: () => void;
+      const rpcGateA = new Promise<void>(resolve => {
+        releaseRpcA = resolve;
+      });
+      let rpcEnteredA!: () => void;
+      const workerAEnteredRpc = new Promise<void>(resolve => {
+        rpcEnteredA = resolve;
+      });
+      const workerARpcCalls: Array<{ params: any; result: any }> = [];
+      const origRpc = mockClient.rpc.bind(mockClient);
+
+      const clientA = {
+        ...mockClient,
+        rpc: async (fnName: string, params: Record<string, any> = {}) => {
+          if (fnName === 'fenced_update_overdue_dispatch') {
+            rpcEnteredA();
+            await rpcGateA;
+            const result = await origRpc(fnName, params);
+            workerARpcCalls.push({ params, result });
+            return result;
+          }
+          return origRpc(fnName, params);
+        },
+      };
+
+      const stackA = buildIsolatedStack(clientA, 'toctou-worker-a');
+      const stackB = buildIsolatedStack(mockClient, 'toctou-worker-b');
+
+      const schedA = new MedicationScheduler({
+        client: clientA,
+        scheduleService: stackA.scheduleService,
+        notificationManager: stackA.notifier,
+        notificationOutbox: stackA.outbox,
+        workerId: 'worker-A-toctou',
+        overdueStallTimeoutMs: 100,
+      });
+      const schedB = new MedicationScheduler({
+        client: mockClient,
+        scheduleService: stackB.scheduleService,
+        notificationManager: stackB.notifier,
+        notificationOutbox: stackB.outbox,
+        workerId: 'worker-B-toctou',
+        overdueStallTimeoutMs: 100,
+      });
+
+      const workerAPromise = schedA.processMedicationChecks({
+        patientIds: [patientId],
+        syntheticCapability: testCap,
+      });
+      await workerAEnteredRpc;
+
+      // Worker A has passed all TS ownership checks and created the patient notification,
+      // and is paused right before the RPC write. Age claim so Worker B reclaims safely.
+      const doseDuringPause = mockClient._store.scheduled_doses.find(d => d.id === 'dose-toctou-19');
+      const claimTokenA = doseDuringPause.overdue_claim_token;
+      doseDuringPause.overdue_processing_started_at = new Date(Date.now() - 5000).toISOString();
+
+      await new Promise(resolve => setTimeout(resolve, 15));
+      await schedB.processMedicationChecks({
+        patientIds: [patientId],
+        syntheticCapability: testCap,
+      });
+
+      const doseAfterB = mockClient._store.scheduled_doses.find(d => d.id === 'dose-toctou-19');
+      const claimTokenB = doseAfterB.overdue_claim_token;
+      const dispPatAfterB = mockClient._store.overdue_alert_dispatches.find(
+        d => d.dose_id === 'dose-toctou-19' && d.recipient_role === 'patient'
+      );
+      const workerBDispatchedAt = dispPatAfterB?.dispatched_at;
+
+      // Resume stale Worker A -> RPC executes under new claimTokenB and MUST be fenced out
+      releaseRpcA();
+      await workerAPromise;
+
+      const finalDose = mockClient._store.scheduled_doses.find(d => d.id === 'dose-toctou-19');
+      const finalDispPat = mockClient._store.overdue_alert_dispatches.find(
+        d => d.dose_id === 'dose-toctou-19' && d.recipient_role === 'patient'
+      );
+      const finalDispCt = mockClient._store.overdue_alert_dispatches.find(
+        d => d.dose_id === 'dose-toctou-19' && d.recipient_role === 'caretaker'
+      );
+      const patientNotifs = mockClient._store.notifications.filter(
+        n => n.dose_id === 'dose-toctou-19' && n.recipient_id === patientId
+      );
+      const caretakerNotifs = mockClient._store.notifications.filter(
+        n => n.dose_id === 'dose-toctou-19' && n.recipient_id === 'ct-toctou-19'
+      );
+
+      assert(
+        'Test 19: Stale worker pausing at RPC persistence after passing initial checks is fenced out atomically; Worker B state and zero-duplicate outcome stay intact',
+        Boolean(claimTokenA) &&
+          Boolean(claimTokenB) &&
+          claimTokenA !== claimTokenB &&
+          workerARpcCalls.length === 1 &&
+          workerARpcCalls[0].params.p_claim_token === claimTokenA &&
+          workerARpcCalls[0].result?.data?.[0]?.fenced_out === true &&
+          workerARpcCalls[0].result?.data?.[0]?.rows_updated === 0 &&
+          finalDispPat?.status === 'dispatched' &&
+          finalDispPat?.dispatched_at === workerBDispatchedAt &&
+          finalDispCt?.status === 'dispatched' &&
+          finalDose?.overdue_claim_token === claimTokenB &&
+          finalDose?.overdue_alert_state === 'completed' &&
+          finalDose?.patient_overdue_alert_sent === true &&
+          finalDose?.caretaker_alert_sent === true &&
+          patientNotifs.length === 1 &&
+          caretakerNotifs.length === 1
+      );
+    }
+
+    {
+      // Test 20: Stale claim RPC rejection for both status='dispatched' and status='failed',
+      // and scheduler non-completion when RPC fencing fires during dispatched transition
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-stale-rpc-20',
+        caretakerIds: [],
+        extraDoseFields: {
+          status: 'overdue',
+          overdue_alert_state: 'partial_failure',
+          patient_overdue_alert_sent: false,
+          overdue_claim_token: 'claim-token-B-active',
+          overdue_processing_started_at: new Date().toISOString(),
+        },
+      });
+
+      mockClient._store.overdue_alert_dispatches.push({
+        id: 'disp-stale-failed-20',
+        dose_id: 'dose-stale-rpc-20',
+        recipient_id: patientId,
+        recipient_role: 'patient',
+        status: 'failed',
+        notification_id: null,
+        attempts: 1,
+        last_error: 'Earlier provider failure',
+        dispatched_at: null,
+      });
+
+      // Subtest 20a: Stale claim trying to set 'dispatched' is fenced out and preserves 'failed' row
+      const staleDispRes = await mockClient.rpc('fenced_update_overdue_dispatch', {
+        p_dose_id: 'dose-stale-rpc-20',
+        p_claim_token: 'claim-token-A-stale',
+        p_dispatch_id: 'disp-stale-failed-20',
+        p_status: 'dispatched',
+        p_attempts: 2,
+        p_last_error: null,
+        p_dispatched_at: new Date().toISOString(),
+      });
+      const rowAfter20a = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-stale-failed-20');
+
+      // Subtest 20b: Active claim sets 'dispatched', then stale claim trying to set 'failed' cannot downgrade it
+      await mockClient.rpc('fenced_update_overdue_dispatch', {
+        p_dose_id: 'dose-stale-rpc-20',
+        p_claim_token: 'claim-token-B-active',
+        p_dispatch_id: 'disp-stale-failed-20',
+        p_status: 'dispatched',
+        p_attempts: 2,
+        p_last_error: null,
+        p_dispatched_at: new Date().toISOString(),
+      });
+      const staleFailRes = await mockClient.rpc('fenced_update_overdue_dispatch', {
+        p_dose_id: 'dose-stale-rpc-20',
+        p_claim_token: 'claim-token-A-stale',
+        p_dispatch_id: 'disp-stale-failed-20',
+        p_status: 'failed',
+        p_attempts: 3,
+        p_last_error: 'Stale worker error',
+      });
+      const rowAfter20b = mockClient._store.overdue_alert_dispatches.find(d => d.id === 'disp-stale-failed-20');
+
+      // Subtest 20c: Full scheduler run loses claim right before RPC 'dispatched' write -> dose NOT marked sent/completed
+      const fx20c = seedOverdueFixture({
+        doseId: 'dose-stale-sched-20c',
+        caretakerIds: [],
+      });
+      const origRpc20c = fx20c.mockClient.rpc.bind(fx20c.mockClient);
+      const client20c = {
+        ...fx20c.mockClient,
+        rpc: async (fnName: string, params: Record<string, any> = {}) => {
+          if (fnName === 'fenced_update_overdue_dispatch') {
+            // Simulate Worker B reclaiming right before Worker A's RPC executes in PostgreSQL
+            const d = fx20c.mockClient._store.scheduled_doses.find(r => r.id === 'dose-stale-sched-20c');
+            d.overdue_claim_token = 'claim-token-B-reclaimed-in-flight';
+          }
+          return origRpc20c(fnName, params);
+        },
+      };
+      const stack20c = buildIsolatedStack(client20c, 'stale-20c');
+      const sched20c = new MedicationScheduler({
+        client: client20c,
+        scheduleService: stack20c.scheduleService,
+        notificationManager: stack20c.notifier,
+        notificationOutbox: stack20c.outbox,
+        workerId: 'worker-A-20c',
+      });
+      await sched20c.processMedicationChecks({
+        patientIds: [fx20c.patientId],
+        syntheticCapability: testCap,
+      });
+
+      const dose20c = fx20c.mockClient._store.scheduled_doses.find(d => d.id === 'dose-stale-sched-20c');
+      const disp20c = fx20c.mockClient._store.overdue_alert_dispatches.find(
+        d => d.dose_id === 'dose-stale-sched-20c'
+      );
+
+      assert(
+        'Test 20: Stale claim RPC rejects both dispatched and failed writes atomically and never marks dose sent or completed',
+        staleDispRes.data?.[0]?.fenced_out === true &&
+          staleDispRes.data?.[0]?.rows_updated === 0 &&
+          rowAfter20a?.status === 'failed' &&
+          rowAfter20a?.last_error === 'Earlier provider failure' &&
+          rowAfter20a?.dispatched_at === null &&
+          staleFailRes.data?.[0]?.fenced_out === true &&
+          staleFailRes.data?.[0]?.rows_updated === 0 &&
+          rowAfter20b?.status === 'dispatched' &&
+          disp20c?.status === 'pending' &&
+          dose20c?.patient_overdue_alert_sent === false &&
+          dose20c?.overdue_alert_state !== 'completed'
+      );
+    }
+
+    {
+      // Test 21: Missing migration 004 RPC (PGRST202) fails closed with [DATABASE MIGRATION REQUIRED]
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-missing-004',
+        caretakerIds: [],
+      });
+      const unmigratedRpcClient = {
+        ...mockClient,
+        rpc: async (fnName: string) => ({
+          data: null,
+          error: {
+            code: 'PGRST202',
+            message: `Could not find the function public.${fnName} in the schema cache`,
+          },
+        }),
+      };
+      const stack = buildIsolatedStack(unmigratedRpcClient, 'missing-004');
+      const sched = new MedicationScheduler({
+        client: unmigratedRpcClient,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+        workerId: 'worker-missing-004',
+      });
+
+      let threw004Err = false;
+      try {
+        await sched.processMedicationChecks({
+          patientIds: [patientId],
+          syntheticCapability: testCap,
+        });
+      } catch (err: any) {
+        threw004Err =
+          err.message.includes('[DATABASE MIGRATION REQUIRED]') &&
+          err.message.includes('004_overdue_dispatch_atomic_fencing.sql');
+      }
+
+      assert('Test 21: Missing 004 RPC migration (PGRST202) fails closed with [DATABASE MIGRATION REQUIRED]', threw004Err);
     }
   } finally {
     const violations = deactivateRealProviderTripwire();

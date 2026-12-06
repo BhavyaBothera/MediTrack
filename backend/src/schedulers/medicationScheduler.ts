@@ -120,12 +120,15 @@ export class MedicationScheduler {
     return (
       code === '42703' ||
       code === '42P01' ||
+      code === '42883' ||
+      code === 'PGRST202' ||
       code === 'PGRST204' ||
       code === 'PGRST205' ||
       msg.includes('overdue_alert_state') ||
       msg.includes('patient_overdue_alert_sent') ||
       msg.includes('overdue_claim_token') ||
       msg.includes('overdue_alert_dispatches') ||
+      msg.includes('fenced_update_overdue_dispatch') ||
       msg.includes('schema cache')
     );
   }
@@ -134,7 +137,7 @@ export class MedicationScheduler {
     if (!error) return;
     if (this.isMissingOverdueMigrationError(error)) {
       throw new Error(
-        `[DATABASE MIGRATION REQUIRED] Migration 003_overdue_alert_reliability.sql is required for concurrency-safe overdue alert tracking (${context}). ` +
+        `[DATABASE MIGRATION REQUIRED] Migration 003_overdue_alert_reliability.sql and 004_overdue_dispatch_atomic_fencing.sql are required for concurrency-safe overdue alert tracking (${context}). ` +
         `Detailed error: ${error.message}`
       );
     }
@@ -252,6 +255,43 @@ export class MedicationScheduler {
    * Durably updates `overdue_alert_dispatches` only while the worker still holds
    * the active claim token on an `'overdue'` dose, and inspects `{ data, error }`.
    */
+  /**
+   * Verifies that this worker currently holds the active claim token on a dose still in 'overdue'.
+   */
+  private async verifyActiveDoseClaim(
+    doseId: string,
+    claimToken: string
+  ): Promise<{ ok: true } | { ok: false; fencedOut: true; error: string }> {
+    const { data: liveDoseCheck, error: lockErr } = await this.client
+      .from('scheduled_doses')
+      .select('status, overdue_claim_token')
+      .eq('id', doseId)
+      .single();
+
+    if (lockErr) {
+      this.assertOverdueSchemaAvailable(lockErr, 'verifying active dose claim');
+    }
+
+    if (
+      lockErr ||
+      !liveDoseCheck ||
+      liveDoseCheck.status !== 'overdue' ||
+      liveDoseCheck.overdue_claim_token !== claimToken
+    ) {
+      return {
+        ok: false,
+        fencedOut: true,
+        error: `Fenced out or dose transitioned (status=${liveDoseCheck?.status || 'unknown'})`,
+      };
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Atomically verifies dose ownership and updates overdue_alert_dispatches inside a single
+   * PostgreSQL transaction via fenced_update_overdue_dispatch (migration 004).
+   */
   private async persistOverdueDispatchUpdate(params: {
     doseId: string;
     claimToken: string;
@@ -259,47 +299,55 @@ export class MedicationScheduler {
     fields: Record<string, any>;
     context: string;
   }): Promise<{ ok: boolean; fencedOut?: boolean; data?: any; error?: string }> {
-    const { data: liveDose, error: liveDoseErr } = await this.client
-      .from('scheduled_doses')
-      .select('status, overdue_claim_token')
-      .eq('id', params.doseId)
-      .single();
+    const { data: rpcData, error: rpcErr } = await this.client.rpc(
+      'fenced_update_overdue_dispatch',
+      {
+        p_dose_id: params.doseId,
+        p_claim_token: params.claimToken,
+        p_dispatch_id: params.dispatchRowId,
+        p_status: params.fields.status,
+        p_notification_id:
+          params.fields.notification_id !== undefined ? params.fields.notification_id : null,
+        p_attempts: params.fields.attempts,
+        p_last_error:
+          params.fields.last_error !== undefined ? params.fields.last_error : null,
+        p_dispatched_at:
+          params.fields.dispatched_at !== undefined ? params.fields.dispatched_at : null,
+      }
+    );
 
-    if (
-      liveDoseErr ||
-      !liveDose ||
-      liveDose.status !== 'overdue' ||
-      liveDose.overdue_claim_token !== params.claimToken
-    ) {
+    if (rpcErr) {
+      this.assertOverdueSchemaAvailable(rpcErr, params.context);
+      return {
+        ok: false,
+        error: `Failed ${params.context}: ${rpcErr.message}`,
+      };
+    }
+
+    const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+    if (!row) {
+      return {
+        ok: false,
+        error: `Failed ${params.context}: empty response from fenced_update_overdue_dispatch`,
+      };
+    }
+
+    if (row.fenced_out) {
       return {
         ok: false,
         fencedOut: true,
-        error: `Lost dose claim or dose transitioned before ${params.context} (status=${liveDose?.status || 'unknown'})`,
+        error: `Lost dose claim or dose transitioned before ${params.context} (status=${row.current_dose_status || 'unknown'})`,
       };
     }
 
-    const { data: updatedRows, error: updateErr } = await this.client
-      .from('overdue_alert_dispatches')
-      .update(params.fields)
-      .eq('id', params.dispatchRowId)
-      .select('*');
-
-    if (updateErr) {
-      this.assertOverdueSchemaAvailable(updateErr, params.context);
-      return {
-        ok: false,
-        error: `Failed ${params.context}: ${updateErr.message}`,
-      };
-    }
-
-    if (!updatedRows || updatedRows.length === 0) {
+    if (!row.rows_updated || row.rows_updated < 1) {
       return {
         ok: false,
         error: `Failed ${params.context}: zero rows updated in overdue_alert_dispatches`,
       };
     }
 
-    return { ok: true, data: updatedRows[0] };
+    return { ok: true, data: row.updated_dispatch };
   }
 
   /**
@@ -370,18 +418,9 @@ export class MedicationScheduler {
     }
 
     // Verify we still hold the active claim and the dose has not been confirmed taken
-    const { data: liveDoseCheck, error: lockErr } = await this.client
-      .from('scheduled_doses')
-      .select('status, overdue_claim_token')
-      .eq('id', doseId)
-      .single();
-
-    if (lockErr || !liveDoseCheck || liveDoseCheck.status !== 'overdue' || liveDoseCheck.overdue_claim_token !== claimToken) {
-      return {
-        ok: false,
-        fencedOut: true,
-        error: `Fenced out or dose transitioned (status=${liveDoseCheck?.status || 'unknown'})`,
-      };
+    const initialClaim = await this.verifyActiveDoseClaim(doseId, claimToken);
+    if (!initialClaim.ok) {
+      return initialClaim;
     }
 
     const nextAttempts = (dispatchRow.attempts || 0) + 1;
@@ -573,6 +612,12 @@ export class MedicationScheduler {
       }
     }
 
+    // Narrow pre-dispatch race window after notification/delivery-log lookups
+    const preDispatchClaim = await this.verifyActiveDoseClaim(doseId, claimToken);
+    if (!preDispatchClaim.ok) {
+      return preDispatchClaim;
+    }
+
     try {
       const dispatchRes = await this.dispatchAlert(payload, syntheticCapability);
       const results = dispatchRes.results || [];
@@ -632,6 +677,9 @@ export class MedicationScheduler {
         error: saveRes.ok ? errMsg : `${errMsg} | ${saveRes.error}`,
       };
     } catch (dispatchErr: any) {
+      if (dispatchErr?.message?.includes('[DATABASE MIGRATION REQUIRED]')) {
+        throw dispatchErr;
+      }
       const errMsg = dispatchErr?.message || 'Unexpected notification dispatch error';
       const saveRes = await this.persistOverdueDispatchUpdate({
         doseId,
