@@ -785,6 +785,9 @@ export class MedicationScheduler {
             .from('scheduled_doses')
             .update({ initial_reminder_sent: false })
             .eq('id', dose.id);
+          if (notifErr?.message?.includes('[DATABASE MIGRATION REQUIRED]')) {
+            throw notifErr;
+          }
         }
       }
     }
@@ -852,6 +855,9 @@ export class MedicationScheduler {
             .from('scheduled_doses')
             .update({ follow_up_reminder_sent: false })
             .eq('id', dose.id);
+          if (notifErr?.message?.includes('[DATABASE MIGRATION REQUIRED]')) {
+            throw notifErr;
+          }
         }
       }
     }
@@ -967,6 +973,7 @@ export class MedicationScheduler {
           payload: {
             recipientId: dose.patient_id,
             patientId: dose.patient_id,
+            recipientRole: 'patient',
             doseId: dose.id,
             medicineId: dose.medicine_id,
             type: 'caretaker_overdue_alert',
@@ -1039,6 +1046,7 @@ Please contact the patient to verify.`;
               payload: {
                 recipientId: c.caretaker_id,
                 patientId: dose.patient_id,
+                recipientRole: 'caretaker',
                 doseId: dose.id,
                 medicineId: dose.medicine_id,
                 type: 'caretaker_overdue_alert',

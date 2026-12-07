@@ -10,6 +10,7 @@ import { notificationOutbox, NotificationOutbox } from './notificationOutbox';
 import { localToUtc } from '../utils/timezone';
 import {
   TrustedSyntheticTestCapability,
+  buildTrustedSyntheticOutboxFlags,
   isLiveExternalProvider,
   isValidTrustedSyntheticCapability,
 } from './syntheticTestBoundary';
@@ -132,6 +133,8 @@ export interface PublicNotifyUserParams {
   doseId?: string;
   medicineId?: string;
   channelsOverride?: string[];
+  recipientRole?: 'patient' | 'caretaker';
+  idempotencyKey?: string;
 }
 
 export interface NotificationManagerOptions {
@@ -225,6 +228,281 @@ export class NotificationManager {
     return this.dispatchNotification(params, syntheticCapability);
   }
 
+  public static buildLogicalNotificationKey(params: PublicNotifyUserParams): string | null {
+    const explicitKey = (params.idempotencyKey || '').trim();
+    if (explicitKey) {
+      return explicitKey;
+    }
+    if (!params.doseId) {
+      return null;
+    }
+    if (params.type === 'caretaker_overdue_alert') {
+      const role =
+        params.recipientRole || (params.recipientId === params.patientId ? 'patient' : 'caretaker');
+      return `notif:overdue:${params.doseId}:${params.recipientId}:${role}`;
+    }
+    return `notif:${params.type}:${params.recipientId}:${params.doseId}`;
+  }
+
+  private assertNotificationIdempotencySchema(error: any, context: string): void {
+    if (!error) return;
+    const code = error.code || '';
+    const msg = (error.message || '').toLowerCase();
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('create_or_get_idempotent_notification') ||
+      msg.includes('claim_or_create_in_app_delivery') ||
+      msg.includes('uq_deliv_logs_notif_channel') ||
+      msg.includes('idempotency_key') ||
+      msg.includes('schema cache')
+    ) {
+      throw new Error(
+        `[DATABASE MIGRATION REQUIRED] Migration 005_notification_creation_idempotency.sql is required for database-enforced notification and in-app idempotency (${context}). ` +
+        `Detailed error: ${error.message}`
+      );
+    }
+  }
+
+  private async deliverInAppWithIdempotency(params: {
+    notificationId: string;
+    notifyParams: PublicNotifyUserParams;
+    provider: NotificationProvider;
+    inAppKey: string;
+    isSynthetic: boolean;
+    syntheticCapability?: TrustedSyntheticTestCapability;
+    recipientAddress?: string;
+    severity: 'info' | 'warning' | 'critical';
+  }): Promise<DeliveryResult> {
+    const {
+      notificationId,
+      notifyParams,
+      provider,
+      inAppKey,
+      isSynthetic,
+      syntheticCapability,
+      recipientAddress,
+      severity,
+    } = params;
+
+    const maxAttempts = 3;
+    const inAppWorkerId = `inapp_mgr_${process.pid}_${Math.random().toString(36).substring(2, 9)}`;
+    const inAppClaimToken = crypto.randomUUID();
+    const inAppInitialFlags: Record<string, any> = isSynthetic
+      ? buildTrustedSyntheticOutboxFlags(inAppKey, notificationId, syntheticCapability!)
+      : { isSynthetic: false, isTestMode: false };
+
+    const { data: claimData, error: claimErr } = await this.client.rpc(
+      'claim_or_create_in_app_delivery',
+      {
+        p_notification_id: notificationId,
+        p_idempotency_key: inAppKey,
+        p_worker_id: inAppWorkerId,
+        p_claim_token: inAppClaimToken,
+        p_provider_response: inAppInitialFlags,
+        p_max_attempts: maxAttempts,
+        p_stall_timeout_ms: 300000,
+      }
+    );
+
+    if (claimErr) {
+      this.assertNotificationIdempotencySchema(claimErr, 'claiming in-app delivery');
+      return {
+        channel: 'in_app',
+        success: false,
+        isTestMode: isSynthetic,
+        error: claimErr.message,
+      };
+    }
+
+    const claimRow = Array.isArray(claimData) ? claimData[0] : claimData;
+    const action = claimRow?.action;
+    const existingLog = claimRow?.delivery_log;
+
+    if (!claimRow?.log_id || !action) {
+      return {
+        channel: 'in_app',
+        success: false,
+        isTestMode: isSynthetic,
+        error: 'Empty response from claim_or_create_in_app_delivery',
+      };
+    }
+
+    if (action === 'already_delivered') {
+      return {
+        channel: 'in_app',
+        success: true,
+        isTestMode: Boolean(isSynthetic || existingLog?.status === 'simulated_test_mode'),
+        recipientAddress: notifyParams.recipientId,
+        providerResponse: {
+          deduplicated: true,
+          delivery_log_id: claimRow.log_id,
+        },
+      };
+    }
+
+    if (action === 'in_progress') {
+      return {
+        channel: 'in_app',
+        success: false,
+        isTestMode: isSynthetic,
+        recipientAddress: notifyParams.recipientId,
+        error: 'In-app delivery already in progress by another worker',
+        providerResponse: {
+          deduplicated: true,
+          in_progress: true,
+          delivery_log_id: claimRow.log_id,
+        },
+      };
+    }
+
+    if (action === 'retry_backoff') {
+      return {
+        channel: 'in_app',
+        success: false,
+        isTestMode: isSynthetic,
+        recipientAddress: notifyParams.recipientId,
+        error: existingLog?.error_message || 'In-app retry scheduled after backoff',
+        providerResponse: {
+          deduplicated: true,
+          retry_scheduled: true,
+          in_progress: true,
+          next_retry_at: existingLog?.provider_response?.next_retry_at,
+          delivery_log_id: claimRow.log_id,
+        },
+      };
+    }
+
+    if (action === 'dead_letter') {
+      return {
+        channel: 'in_app',
+        success: false,
+        isTestMode: isSynthetic,
+        recipientAddress: notifyParams.recipientId,
+        error: existingLog?.error_message || 'In-app delivery exhausted max retry attempts',
+        providerResponse: {
+          deduplicated: true,
+          dead_letter: true,
+          delivery_log_id: claimRow.log_id,
+        },
+      };
+    }
+
+    const payload: NotificationPayload = {
+      notificationId,
+      recipientId: notifyParams.recipientId,
+      patientId: notifyParams.patientId,
+      type: notifyParams.type,
+      title: notifyParams.title,
+      message: notifyParams.message,
+      severity,
+      recipientAddress,
+    };
+
+    const prevAttempts = Number(existingLog?.attempts ?? existingLog?.provider_response?.attempts ?? 0);
+    const nextAttempts = prevAttempts + 1;
+    const effectiveMaxAttempts = Number(existingLog?.provider_response?.max_attempts || maxAttempts);
+
+    let sendRes: DeliveryResult | null = null;
+    let failureMsg = '';
+
+    try {
+      sendRes = await provider.send(payload);
+      if (!sendRes?.success) {
+        failureMsg = sendRes?.error || 'In-app provider returned unsuccessful';
+      }
+    } catch (inAppErr: any) {
+      failureMsg = inAppErr?.message || 'Unexpected in-app delivery error';
+    }
+
+    if (sendRes && sendRes.success) {
+      const deliveredIso = new Date().toISOString();
+      const isSimulated = Boolean(isSynthetic || sendRes.isTestMode);
+      const { data: finishedRows, error: finishErr } = await this.client
+        .from('notification_delivery_logs')
+        .update({
+          status: isSimulated ? 'simulated_test_mode' : 'delivered',
+          attempts: nextAttempts,
+          delivered_at: deliveredIso,
+          error_message: null,
+          provider_response: {
+            ...(existingLog?.provider_response || {}),
+            ...inAppInitialFlags,
+            outbox_state: 'delivered',
+            idempotency_key: inAppKey,
+            attempts: nextAttempts,
+            max_attempts: effectiveMaxAttempts,
+            delivered_at: deliveredIso,
+            claim_token: inAppClaimToken,
+            worker_id: inAppWorkerId,
+          },
+        })
+        .eq('id', claimRow.log_id)
+        .eq('status', 'pending')
+        .contains('provider_response', {
+          claim_token: inAppClaimToken,
+          worker_id: inAppWorkerId,
+          outbox_state: 'processing',
+        })
+        .select('id');
+
+      if (finishErr || !finishedRows || finishedRows.length === 0) {
+        return {
+          channel: 'in_app',
+          success: false,
+          isTestMode: isSimulated,
+          error: finishErr?.message || 'Fenced out while completing in_app delivery log',
+        };
+      }
+
+      return {
+        ...sendRes,
+        isTestMode: isSimulated,
+      };
+    }
+
+    const isExhausted = nextAttempts >= effectiveMaxAttempts;
+    const backoffMs = Math.min(2000 * Math.pow(2, nextAttempts - 1), 300000);
+    const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+
+    await this.client
+      .from('notification_delivery_logs')
+      .update({
+        status: isExhausted ? 'failed' : 'pending',
+        attempts: nextAttempts,
+        error_message: failureMsg,
+        provider_response: {
+          ...(existingLog?.provider_response || {}),
+          ...inAppInitialFlags,
+          outbox_state: isExhausted ? 'dead_letter' : 'retry_scheduled',
+          idempotency_key: inAppKey,
+          attempts: nextAttempts,
+          max_attempts: effectiveMaxAttempts,
+          next_retry_at: isExhausted ? existingLog?.provider_response?.next_retry_at : nextRetryAt,
+          last_error: failureMsg,
+          claim_token: inAppClaimToken,
+          worker_id: inAppWorkerId,
+        },
+      })
+      .eq('id', claimRow.log_id)
+      .eq('status', 'pending')
+      .contains('provider_response', {
+        claim_token: inAppClaimToken,
+        worker_id: inAppWorkerId,
+        outbox_state: 'processing',
+      })
+      .select('id');
+
+    return {
+      channel: 'in_app',
+      success: false,
+      isTestMode: Boolean(isSynthetic || sendRes?.isTestMode),
+      error: failureMsg,
+    };
+  }
+
   /**
    * Shared dispatch orchestration handling in-app persistence, quiet hours, critical bypass, and persistent outbox enqueueing.
    */
@@ -262,29 +540,35 @@ export class NotificationManager {
       new Date()
     );
 
-    // 3. Persist notification in database queue
-    const { data: notifRecord, error: notifError } = await this.client
-      .from('notifications')
-      .insert({
-        recipient_id: params.recipientId,
-        patient_id: params.patientId,
-        dose_id: params.doseId || null,
-        medicine_id: params.medicineId || null,
-        type: params.type,
-        title: params.title,
-        message: params.message,
-        severity,
-        status: 'queued',
-      })
-      .select('id')
-      .single();
+    // 3. Atomically create or recover logical notification in database queue
+    const logicalNotificationKey = NotificationManager.buildLogicalNotificationKey(params);
+    const { data: notifRpcData, error: notifRpcError } = await this.client.rpc(
+      'create_or_get_idempotent_notification',
+      {
+        p_recipient_id: params.recipientId,
+        p_patient_id: params.patientId,
+        p_dose_id: params.doseId || null,
+        p_medicine_id: params.medicineId || null,
+        p_type: params.type,
+        p_title: params.title,
+        p_message: params.message,
+        p_severity: severity,
+        p_status: 'queued',
+        p_idempotency_key: logicalNotificationKey,
+      }
+    );
 
-    if (notifError || !notifRecord) {
-      console.error('[NotificationManager] Failed to create notification record:', notifError);
-      throw new Error(`Failed to queue notification: ${notifError?.message}`);
+    if (notifRpcError) {
+      this.assertNotificationIdempotencySchema(notifRpcError, 'creating idempotent notification');
+      console.error('[NotificationManager] Failed to create notification record:', notifRpcError);
+      throw new Error(`Failed to queue notification: ${notifRpcError.message}`);
     }
 
-    const notificationId = notifRecord.id;
+    const notifRpcRow = Array.isArray(notifRpcData) ? notifRpcData[0] : notifRpcData;
+    const notificationId = notifRpcRow?.notification_id || notifRpcRow?.notification?.id;
+    if (!notificationId) {
+      throw new Error('Failed to queue notification: empty response from create_or_get_idempotent_notification');
+    }
 
     // 4. Determine channels to use
     let targetChannels: string[] = [];
@@ -318,51 +602,38 @@ export class NotificationManager {
         recipientAddress = recipient?.phone;
       }
 
-      const idempotencyKey = NotificationOutbox.generateIdempotencyKey(
-        params.type,
-        params.recipientId,
-        params.doseId,
-        channel
-      );
+      const explicitRole =
+        params.type === 'caretaker_overdue_alert'
+          ? params.recipientRole || (params.recipientId === params.patientId ? 'patient' : 'caretaker')
+          : undefined;
 
-      // In-App Channel is delivered immediately to ensure the patient has the notification in their UI
+      const explicitLogicalKey = (params.idempotencyKey || '').trim();
+      const idempotencyKey = explicitLogicalKey
+        ? `${explicitLogicalKey}:${channel}`
+        : NotificationOutbox.generateIdempotencyKey(
+            params.type,
+            params.recipientId,
+            params.doseId,
+            channel,
+            explicitRole
+          );
+
+      // In-App Channel: database-enforced idempotent claim/create with retry-policy recovery
       if (channel === 'in_app') {
-        const payload: NotificationPayload = {
+        const inAppKey = logicalNotificationKey
+          ? `${logicalNotificationKey}:in_app`
+          : `notif:in_app:${notificationId}`;
+        const inAppRes = await this.deliverInAppWithIdempotency({
           notificationId,
-          recipientId: params.recipientId,
-          patientId: params.patientId,
-          type: params.type,
-          title: params.title,
-          message: params.message,
-          severity,
+          notifyParams: params,
+          provider,
+          inAppKey,
+          isSynthetic,
+          syntheticCapability,
           recipientAddress,
-        };
-
-        try {
-          const res = await provider.send(payload);
-          results.push(res);
-
-          await this.client.from('notification_delivery_logs').insert({
-            notification_id: notificationId,
-            channel: 'in_app',
-            recipient_address: null,
-            status: res.isTestMode ? 'simulated_test_mode' : 'delivered',
-            attempts: 1,
-            provider_response: {
-              outbox_state: 'delivered',
-              idempotency_key: idempotencyKey,
-              attempts: 1,
-              max_attempts: 1,
-              next_retry_at: new Date().toISOString(),
-              delivered_at: new Date().toISOString(),
-              isSynthetic,
-              isTestMode: isSynthetic,
-            },
-            delivered_at: new Date().toISOString(),
-          });
-        } catch (inAppErr: any) {
-          results.push({ channel: 'in_app', success: false, isTestMode: false, error: inAppErr.message });
-        }
+          severity,
+        });
+        results.push(inAppRes);
         continue;
       }
 
@@ -415,12 +686,60 @@ export class NotificationManager {
 
       // External Channels: Immediate dispatch through persistent outbox
       try {
-        const { outboxId, isDuplicate } = isSynthetic
+        const { outboxId, state: existingState, status: existingLogStatus, isDuplicate } = isSynthetic
           ? await this.outbox.enqueueSyntheticTest(enqueuePayload, syntheticCapability!)
           : await this.outbox.enqueue(enqueuePayload);
 
         if (isDuplicate) {
           console.log(`[NotificationManager] Duplicate notification suppressed by idempotency key: ${idempotencyKey}`);
+          if (
+            existingLogStatus === 'delivered' ||
+            existingLogStatus === 'simulated_test_mode' ||
+            existingState === 'delivered'
+          ) {
+            results.push({
+              channel: channel as any,
+              success: true,
+              isTestMode: Boolean(isSynthetic || existingLogStatus === 'simulated_test_mode'),
+              recipientAddress,
+              providerResponse: {
+                deduplicated: true,
+                outbox_id: outboxId,
+                outbox_state: existingState,
+              },
+            });
+            continue;
+          }
+
+          if (existingState === 'queued') {
+            const recoveredClaim = await this.outbox.claimSingleJob(outboxId, idempotencyKey);
+            if (recoveredClaim) {
+              const recoveredRes = await this.outbox.executeJob(
+                recoveredClaim,
+                provider,
+                preferences?.push_subscription
+              );
+              results.push(recoveredRes);
+              continue;
+            }
+          }
+
+          results.push({
+            channel: channel as any,
+            success: false,
+            isTestMode: isSynthetic,
+            recipientAddress,
+            error: `Outbox delivery ${existingState || existingLogStatus || 'pending'}`,
+            providerResponse: {
+              deduplicated: true,
+              outbox_id: outboxId,
+              outbox_state: existingState,
+              in_progress:
+                existingState === 'queued' ||
+                existingState === 'processing' ||
+                existingState === 'retry_scheduled',
+            },
+          });
           continue;
         }
 
@@ -431,6 +750,18 @@ export class NotificationManager {
             `[NotificationManager] Job ${outboxId} was already claimed by background worker or another runner. ` +
             `Skipping immediate provider dispatch to prevent duplicate external messages.`
           );
+          results.push({
+            channel: channel as any,
+            success: false,
+            isTestMode: isSynthetic,
+            recipientAddress,
+            error: `Job ${outboxId} is already claimed by another worker`,
+            providerResponse: {
+              deduplicated: true,
+              in_progress: true,
+              outbox_id: outboxId,
+            },
+          });
           continue;
         }
 
@@ -447,19 +778,37 @@ export class NotificationManager {
       }
     }
 
-    // Update overall notification status in database:
-    // - Confirmed LIVE external delivery sets parent notification to 'delivered'
-    // - Simulated external test mode or in-app only sets parent notification to 'sent' (NOT 'delivered')
-    // - If all attempts failed, set to 'failed'
-    // - If items held for quiet hours, set to 'queued'
+    // Update overall notification status safely without falsely marking in-progress jobs delivered
+    // or downgrading an already-completed or read notification.
     const hasLiveExternal = results.some(r => r.channel !== 'in_app' && r.success && !r.isTestMode);
     const anySuccess = results.some(r => r.success);
-    const finalStatus = hasLiveExternal ? 'delivered' : (hasHeld ? 'queued' : (anySuccess ? 'sent' : 'failed'));
+    const hasInProgress = results.some(
+      r => !r.success && Boolean(r.providerResponse?.in_progress)
+    );
+    const finalStatus = hasLiveExternal
+      ? 'delivered'
+      : hasHeld
+      ? 'queued'
+      : anySuccess
+      ? 'sent'
+      : hasInProgress
+      ? 'queued'
+      : 'failed';
 
-    await this.client
+    let statusUpdateQuery = this.client
       .from('notifications')
       .update({ status: finalStatus })
       .eq('id', notificationId);
+
+    if (finalStatus === 'delivered') {
+      statusUpdateQuery = statusUpdateQuery.neq('status', 'read');
+    } else if (finalStatus === 'sent') {
+      statusUpdateQuery = statusUpdateQuery.in('status', ['queued', 'failed', 'sent']);
+    } else {
+      statusUpdateQuery = statusUpdateQuery.eq('status', 'queued');
+    }
+
+    await statusUpdateQuery;
 
     return { notificationId, results };
   }

@@ -166,12 +166,32 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
           const inserted: any[] = [];
           for (const r of rows) {
             // Enforce unique constraints modeled in unit tests
+            if (tableName === 'notifications' && r.idempotency_key) {
+              const dup = table.find(existing => existing.idempotency_key === r.idempotency_key);
+              if (dup) {
+                return {
+                  data: null,
+                  error: { code: '23505', message: 'duplicate key value violates unique constraint "uq_notifications_idempotency_key"' },
+                };
+              }
+            }
             if (tableName === 'notification_delivery_logs' && r.idempotency_key) {
               const dup = table.find(existing => existing.idempotency_key === r.idempotency_key);
               if (dup) {
                 return {
                   data: null,
                   error: { code: '23505', message: 'duplicate key value violates unique constraint "notification_delivery_logs_idempotency_key"' },
+                };
+              }
+            }
+            if (tableName === 'notification_delivery_logs' && r.notification_id && r.channel) {
+              const dup = table.find(
+                existing => existing.notification_id === r.notification_id && existing.channel === r.channel
+              );
+              if (dup) {
+                return {
+                  data: null,
+                  error: { code: '23505', message: 'duplicate key value violates unique constraint "uq_deliv_logs_notif_channel"' },
                 };
               }
             }
@@ -304,6 +324,274 @@ export function createMockSupabaseClient(initialData?: MockStoreData) {
       fnName: string,
       params: Record<string, any> = {}
     ): Promise<{ data: any; error: any }> => {
+      if (fnName === 'create_or_get_idempotent_notification') {
+        const {
+          p_recipient_id,
+          p_patient_id,
+          p_dose_id = null,
+          p_medicine_id = null,
+          p_type = 'system',
+          p_title = '',
+          p_message = '',
+          p_severity = 'info',
+          p_status = 'queued',
+          p_idempotency_key = null,
+        } = params || {};
+
+        if (!p_recipient_id || !p_patient_id || !p_type) {
+          return {
+            data: null,
+            error: { code: '22004', message: 'p_recipient_id, p_patient_id, and p_type are required' },
+          };
+        }
+
+        const cleanKey = p_idempotency_key ? String(p_idempotency_key).trim() : '';
+        const keyOrNull = cleanKey.length > 0 ? cleanKey : null;
+        const notifs: any[] = store.notifications || [];
+
+        if (keyOrNull) {
+          const existing = notifs.find((n: any) => n.idempotency_key === keyOrNull);
+          if (existing) {
+            return {
+              data: [
+                {
+                  created: false,
+                  notification_id: existing.id,
+                  notification: { ...existing },
+                },
+              ],
+              error: null,
+            };
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const newRow = {
+          id: crypto.randomUUID(),
+          recipient_id: p_recipient_id,
+          patient_id: p_patient_id,
+          dose_id: p_dose_id,
+          medicine_id: p_medicine_id,
+          type: p_type,
+          title: p_title,
+          message: p_message,
+          severity: p_severity || 'info',
+          status: p_status || 'queued',
+          is_read: false,
+          idempotency_key: keyOrNull,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        notifs.push(newRow);
+
+        return {
+          data: [
+            {
+              created: true,
+              notification_id: newRow.id,
+              notification: { ...newRow },
+            },
+          ],
+          error: null,
+        };
+      }
+
+      if (fnName === 'claim_or_create_in_app_delivery') {
+        const {
+          p_notification_id,
+          p_idempotency_key = null,
+          p_worker_id,
+          p_claim_token,
+          p_provider_response = {},
+          p_max_attempts = 3,
+          p_stall_timeout_ms = 300000,
+        } = params || {};
+
+        if (
+          !p_notification_id ||
+          !p_worker_id ||
+          String(p_worker_id).trim() === '' ||
+          !p_claim_token ||
+          String(p_claim_token).trim() === ''
+        ) {
+          return {
+            data: null,
+            error: { code: '22004', message: 'p_notification_id, p_worker_id, and p_claim_token are required' },
+          };
+        }
+
+        const cleanKey = p_idempotency_key ? String(p_idempotency_key).trim() : '';
+        const keyOrNull = cleanKey.length > 0 ? cleanKey : null;
+        const nowIso = new Date().toISOString();
+        const effectiveMax = Number(p_max_attempts || 3);
+        const processingMeta: Record<string, any> = {
+          ...(p_provider_response || {}),
+          outbox_state: 'processing',
+          worker_id: p_worker_id,
+          claim_token: p_claim_token,
+          processing_started_at: nowIso,
+          max_attempts: effectiveMax,
+        };
+        if (keyOrNull) {
+          processingMeta.idempotency_key = keyOrNull;
+        }
+
+        const logs: any[] = store.notification_delivery_logs || [];
+        let existingIdx = logs.findIndex(
+          (d: any) => d.notification_id === p_notification_id && d.channel === 'in_app'
+        );
+        if (existingIdx === -1 && keyOrNull) {
+          existingIdx = logs.findIndex((d: any) => d.idempotency_key === keyOrNull);
+        }
+
+        if (existingIdx === -1) {
+          const newLog = {
+            id: crypto.randomUUID(),
+            notification_id: p_notification_id,
+            channel: 'in_app',
+            recipient_address: null,
+            status: 'pending',
+            attempts: 0,
+            error_message: null,
+            delivered_at: null,
+            idempotency_key: keyOrNull,
+            provider_response: processingMeta,
+            created_at: nowIso,
+          };
+          logs.push(newLog);
+          return {
+            data: [
+              {
+                action: 'execute',
+                log_id: newLog.id,
+                delivery_log: { ...newLog },
+              },
+            ],
+            error: null,
+          };
+        }
+
+        const currentLog = logs[existingIdx];
+        if (currentLog.channel !== 'in_app') {
+          return {
+            data: null,
+            error: {
+              code: 'P0001',
+              message: `Idempotency key conflict against non-in_app channel "${currentLog.channel}"`,
+            },
+          };
+        }
+
+        if (currentLog.status === 'delivered' || currentLog.status === 'simulated_test_mode') {
+          return {
+            data: [
+              {
+                action: 'already_delivered',
+                log_id: currentLog.id,
+                delivery_log: { ...currentLog },
+              },
+            ],
+            error: null,
+          };
+        }
+
+        const meta = currentLog.provider_response || {};
+        const state = meta.outbox_state || '';
+        const attempts = Number(currentLog.attempts || 0);
+        const rowMaxAttempts = Number(meta.max_attempts || effectiveMax);
+
+        if (state === 'dead_letter' || (currentLog.status === 'failed' && attempts >= rowMaxAttempts)) {
+          return {
+            data: [
+              {
+                action: 'dead_letter',
+                log_id: currentLog.id,
+                delivery_log: { ...currentLog },
+              },
+            ],
+            error: null,
+          };
+        }
+
+        if (currentLog.status === 'pending' && state === 'processing') {
+          const startedMs = meta.processing_started_at
+            ? new Date(meta.processing_started_at).getTime()
+            : NaN;
+          const stallMs = Math.max(Number(p_stall_timeout_ms ?? 300000), 0);
+          if (!Number.isNaN(startedMs) && startedMs >= Date.now() - stallMs) {
+            return {
+              data: [
+                {
+                  action: 'in_progress',
+                  log_id: currentLog.id,
+                  delivery_log: { ...currentLog },
+                },
+              ],
+              error: null,
+            };
+          }
+
+          const updatedLog = {
+            ...currentLog,
+            status: 'pending',
+            provider_response: {
+              ...meta,
+              ...processingMeta,
+              attempts,
+              recovery_attempts: Number(meta.recovery_attempts || 0) + 1,
+            },
+          };
+          logs[existingIdx] = updatedLog;
+          return {
+            data: [
+              {
+                action: 'execute',
+                log_id: updatedLog.id,
+                delivery_log: { ...updatedLog },
+              },
+            ],
+            error: null,
+          };
+        }
+
+        if (state === 'retry_scheduled' && meta.next_retry_at) {
+          const retryAtMs = new Date(meta.next_retry_at).getTime();
+          if (!Number.isNaN(retryAtMs) && retryAtMs > Date.now()) {
+            return {
+              data: [
+                {
+                  action: 'retry_backoff',
+                  log_id: currentLog.id,
+                  delivery_log: { ...currentLog },
+                },
+              ],
+              error: null,
+            };
+          }
+        }
+
+        const updatedRetryLog = {
+          ...currentLog,
+          status: 'pending',
+          provider_response: {
+            ...meta,
+            ...processingMeta,
+            attempts,
+          },
+        };
+        logs[existingIdx] = updatedRetryLog;
+        return {
+          data: [
+            {
+              action: 'execute',
+              log_id: updatedRetryLog.id,
+              delivery_log: { ...updatedRetryLog },
+            },
+          ],
+          error: null,
+        };
+      }
+
       if (fnName !== 'fenced_update_overdue_dispatch') {
         return {
           data: null,

@@ -189,7 +189,7 @@ export async function runLiveSchemaVerificationGate(
   if (isOfflineMode) {
     if (!quiet) {
       console.warn('\n⚠️  [OFFLINE MODE] --offline specified: Live Supabase database checks did NOT execute.');
-      console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 7 INCOMPLETE checks.\n');
+      console.warn('⚠️  Result will be explicitly marked NOT LIVE-VERIFIED with 8 INCOMPLETE checks.\n');
     }
 
     const offlineReason = 'Offline mode requested (--offline); live Supabase verification skipped (NOT LIVE-VERIFIED)';
@@ -200,6 +200,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', offlineReason);
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', offlineReason);
     assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', offlineReason);
+    assertIncomplete('Live Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs verified on live database', offlineReason);
     return;
   }
 
@@ -242,6 +243,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.6: Migration 003 table public.overdue_alert_dispatches and required columns exist on live database', unreachableReason);
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', unreachableReason);
     assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', unreachableReason);
+    assertIncomplete('Live Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs verified on live database', unreachableReason);
     return;
   }
 
@@ -268,6 +270,8 @@ export async function runLiveSchemaVerificationGate(
     let createdAuthUserId = '';
     let testNotificationId = '';
     const insertedLogIds: string[] = [];
+    const createdNotifIds005: string[] = [];
+    let checked005 = false;
 
     try {
       const { data: userAuth, error: authErr } = await client.auth.admin.createUser({
@@ -365,12 +369,150 @@ export async function runLiveSchemaVerificationGate(
           secondErr?.message || `Second insert unexpectedly succeeded with log ID ${secondLog?.id}`
         );
       }
+
+      // Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs
+      checked005 = true;
+      const { error: notifColErr } = await client
+        .from('notifications')
+        .select('id, idempotency_key')
+        .limit(1);
+
+      if (notifColErr) {
+        assertFail(
+          'Live Check 5.10: Migration 005 column notifications.idempotency_key missing on live database',
+          notifColErr.message
+        );
+      } else {
+        const probe005Key = `probe_005_${Date.now()}_${syntheticId.substring(0, 8)}`;
+        const { data: r1, error: r1Err } = await client.rpc('create_or_get_idempotent_notification', {
+          p_recipient_id: createdAuthUserId,
+          p_patient_id: createdAuthUserId,
+          p_type: 'system',
+          p_title: '[TEST ONLY] 005 Original Title',
+          p_message: 'Original body',
+          p_severity: 'info',
+          p_status: 'queued',
+          p_idempotency_key: probe005Key,
+        });
+
+        const row1 = Array.isArray(r1) ? r1[0] : r1;
+        if (row1?.notification_id) {
+          createdNotifIds005.push(row1.notification_id);
+        }
+
+        if (r1Err || !row1?.created || !row1?.notification_id) {
+          assertFail(
+            'Live Check 5.10: Migration 005 RPC create_or_get_idempotent_notification missing or failed',
+            r1Err?.message || JSON.stringify(row1)
+          );
+        } else {
+          const { data: r2, error: r2Err } = await client.rpc('create_or_get_idempotent_notification', {
+            p_recipient_id: createdAuthUserId,
+            p_patient_id: createdAuthUserId,
+            p_type: 'system',
+            p_title: '[TEST ONLY] 005 Conflicting Overwrite Attempt',
+            p_message: 'Overwrite body',
+            p_severity: 'critical',
+            p_status: 'failed',
+            p_idempotency_key: probe005Key,
+          });
+          const row2 = Array.isArray(r2) ? r2[0] : r2;
+
+          const claimToken005 = `probe_inapp_claim_${syntheticId.substring(0, 8)}`;
+          const { data: c1, error: c1Err } = await client.rpc('claim_or_create_in_app_delivery', {
+            p_notification_id: row1.notification_id,
+            p_idempotency_key: `${probe005Key}:in_app`,
+            p_worker_id: 'probe-worker-1',
+            p_claim_token: claimToken005,
+            p_provider_response: { isSynthetic: true, isTestMode: true },
+            p_max_attempts: 3,
+            p_stall_timeout_ms: 300000,
+          });
+          const cRow1 = Array.isArray(c1) ? c1[0] : c1;
+          if (cRow1?.log_id) {
+            insertedLogIds.push(cRow1.log_id);
+          }
+
+          let cRow2: any = null;
+          let c2Err: any = null;
+          let dupChanErr: any = null;
+          if (!c1Err && cRow1?.log_id && cRow1?.action === 'execute') {
+            await client
+              .from('notification_delivery_logs')
+              .update({ status: 'simulated_test_mode', attempts: 1 })
+              .eq('id', cRow1.log_id);
+
+            const dupInAppRes = await client.rpc('claim_or_create_in_app_delivery', {
+              p_notification_id: row1.notification_id,
+              p_idempotency_key: `${probe005Key}:in_app`,
+              p_worker_id: 'probe-worker-2',
+              p_claim_token: `${claimToken005}_2`,
+              p_provider_response: { isSynthetic: true, isTestMode: true },
+              p_max_attempts: 3,
+              p_stall_timeout_ms: 300000,
+            });
+            c2Err = dupInAppRes.error;
+            cRow2 = Array.isArray(dupInAppRes.data) ? dupInAppRes.data[0] : dupInAppRes.data;
+
+            const rawDupChan = await client.from('notification_delivery_logs').insert({
+              notification_id: row1.notification_id,
+              channel: 'in_app',
+              status: 'simulated_test_mode',
+              idempotency_key: `distinct_inapp_${probe005Key}`,
+            });
+            if (rawDupChan.data && Array.isArray(rawDupChan.data) && rawDupChan.data[0]?.id) {
+              insertedLogIds.push(rawDupChan.data[0].id);
+            }
+            dupChanErr = rawDupChan.error;
+          }
+
+          const recoveredOriginalNoOverwrite =
+            !r2Err &&
+            row2?.created === false &&
+            row2?.notification_id === row1.notification_id &&
+            row2?.notification?.title === '[TEST ONLY] 005 Original Title';
+
+          const inAppIdempVerified =
+            !c1Err &&
+            cRow1?.action === 'execute' &&
+            !c2Err &&
+            cRow2?.action === 'already_delivered' &&
+            cRow2?.log_id === cRow1.log_id &&
+            dupChanErr &&
+            (dupChanErr.code === '23505' ||
+              dupChanErr.message?.includes('duplicate key') ||
+              dupChanErr.message?.includes('uq_deliv_logs_notif_channel'));
+
+          if (recoveredOriginalNoOverwrite && inAppIdempVerified) {
+            assertPass(
+              'Live Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs verified on live database'
+            );
+          } else {
+            assertFail(
+              'Live Check 5.10: Migration 005 idempotency verification failed',
+              JSON.stringify({
+                r2Err: r2Err?.message,
+                row2Created: row2?.created,
+                titlePreserved: row2?.notification?.title,
+                c1Err: c1Err?.message,
+                cRow1Action: cRow1?.action,
+                c2Err: c2Err?.message,
+                cRow2Action: cRow2?.action,
+                dupChanErr: dupChanErr?.code || dupChanErr?.message,
+              })
+            );
+          }
+        }
+      }
     } catch (testErr: any) {
       assertIncomplete('Live Check 5.3: Safe synthetic isolation could not be established', testErr.message);
+      if (!checked005) {
+        assertIncomplete('Live Check 5.10: Migration 005 verification skipped due to synthetic setup error', testErr.message);
+      }
     } finally {
       const cleanupResult = await cleanupSyntheticTestFixtures({
         deliveryLogIds: insertedLogIds,
-        notificationIds: testNotificationId ? [testNotificationId] : [],
+        notificationIds: [...(testNotificationId ? [testNotificationId] : []), ...createdNotifIds005],
         authUserId: createdAuthUserId,
         client,
       });
@@ -1409,9 +1551,10 @@ async function runMigrationSafetyTests() {
     files.includes('001_initial_schema.sql') &&
     files.includes('002_outbox_idempotency.sql') &&
     files.includes('003_overdue_alert_reliability.sql') &&
-    files.includes('004_overdue_dispatch_atomic_fencing.sql')
+    files.includes('004_overdue_dispatch_atomic_fencing.sql') &&
+    files.includes('005_notification_creation_idempotency.sql')
   ) {
-    assertPass('SQL Guard 3.6: Migrations directory contains 001, 002, 003, and 004');
+    assertPass('SQL Guard 3.6: Migrations directory contains 001, 002, 003, 004, and 005');
   } else {
     assertFail('SQL Guard 3.6: Migrations directory files check', `Found files: ${files.join(', ')}`);
   }
@@ -1492,9 +1635,10 @@ async function runMigrationSafetyTests() {
     initialSummary.appliedVersions.includes('001') &&
     initialSummary.appliedVersions.includes('002') &&
     initialSummary.appliedVersions.includes('003') &&
-    initialSummary.appliedVersions.includes('004')
+    initialSummary.appliedVersions.includes('004') &&
+    initialSummary.appliedVersions.includes('005')
   ) {
-    assertPass(`Checksum 4.1: Initial run applies all ${files.length} migrations (001, 002, 003, 004)`);
+    assertPass(`Checksum 4.1: Initial run applies all ${files.length} migrations (001, 002, 003, 004, 005)`);
   } else {
     assertFail('Checksum 4.1: Initial run application', `Applied: ${initialSummary.appliedVersions.join(', ')}`);
   }
@@ -1503,7 +1647,8 @@ async function runMigrationSafetyTests() {
     mockClient.schemaMigrations.has('001') &&
     mockClient.schemaMigrations.has('002') &&
     mockClient.schemaMigrations.has('003') &&
-    mockClient.schemaMigrations.has('004')
+    mockClient.schemaMigrations.has('004') &&
+    mockClient.schemaMigrations.has('005')
   ) {
     assertPass('Checksum 4.2: public.schema_migrations recorded all versions with checksums');
   } else {
@@ -2269,18 +2414,23 @@ async function runMigrationSafetyTests() {
     }
   }
 
-  // Test 6.12: Regression test - simulated database with 001/002/003 present but 004 RPC absent CANNOT pass release gate
+  // Test 6.12: Regression test - simulated database with 001/002/003/005 present but 004 RPC absent CANNOT pass release gate
   {
     const baseSimClient = createMockSupabaseClient();
     const simNo004Client: any = {
       ...baseSimClient,
-      rpc: async (fnName: string) => ({
-        data: null,
-        error: {
-          code: 'PGRST202',
-          message: `Could not find the function public.${fnName} in the schema cache`,
-        },
-      }),
+      rpc: async (fnName: string, params: Record<string, any> = {}) => {
+        if (fnName === 'fenced_update_overdue_dispatch') {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST202',
+              message: `Could not find the function public.${fnName} in the schema cache`,
+            },
+          };
+        }
+        return baseSimClient.rpc(fnName, params);
+      },
       auth: {
         admin: {
           createUser: async () => ({ data: { user: { id: crypto.randomUUID() } }, error: null }),
@@ -2331,6 +2481,76 @@ async function runMigrationSafetyTests() {
     }
   }
 
+  // Test 6.13: Regression test - simulated database with 001/002/003/004 present but 005 RPCs absent CANNOT pass release gate
+  {
+    const baseSimClient = createMockSupabaseClient();
+    const simNo005Client: any = {
+      ...baseSimClient,
+      rpc: async (fnName: string, params: Record<string, any> = {}) => {
+        if (
+          fnName === 'create_or_get_idempotent_notification' ||
+          fnName === 'claim_or_create_in_app_delivery'
+        ) {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST202',
+              message: `Could not find the function public.${fnName} in the schema cache`,
+            },
+          };
+        }
+        return baseSimClient.rpc(fnName, params);
+      },
+      auth: {
+        admin: {
+          createUser: async () => ({ data: { user: { id: crypto.randomUUID() } }, error: null }),
+          deleteUser: async () => ({ error: null }),
+        },
+      },
+    };
+
+    let sim005Passed = 0;
+    let sim005Failed = 0;
+    let sim005Incomplete = 0;
+    const sim005Failures: string[] = [];
+
+    await runLiveSchemaVerificationGate(
+      simNo005Client,
+      {
+        approvedRef,
+        assertPass: () => {
+          sim005Passed++;
+        },
+        assertFail: (title: string) => {
+          sim005Failed++;
+          sim005Failures.push(title);
+        },
+        assertIncomplete: () => {
+          sim005Incomplete++;
+        },
+      },
+      { isOfflineMode: false, quiet: true }
+    );
+
+    const sim005Outcome = evaluateMigrationReleaseGateOutcome({
+      passed: sim005Passed,
+      failed: sim005Failed,
+      incomplete: sim005Incomplete,
+      isOfflineMode: false,
+    });
+
+    const missing005Detected = sim005Failures.some(f => f.includes('Live Check 5.10'));
+
+    if (!sim005Outcome.approved && sim005Outcome.exitCode === 1 && sim005Failed === 1 && missing005Detected) {
+      assertPass('Release Gate 6.13: Database missing migration 005 RPC fails release gate even when 001/002/003/004 pass');
+    } else {
+      assertFail(
+        'Release Gate 6.13: Missing migration 005 gate regression check failed',
+        JSON.stringify({ sim005Passed, sim005Failed, sim005Incomplete, sim005Outcome, sim005Failures })
+      );
+    }
+  }
+
   // =========================================================================
   // SUMMARY
   // =========================================================================
@@ -2360,7 +2580,7 @@ async function runMigrationSafetyTests() {
     console.error(`❌ Release gate requires live Supabase verification when online. Re-run when the approved test host is reachable (or run test:migration:offline for offline-only checks).\n`);
     process.exit(1);
   } else {
-    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks (001, 002, 003, 004) passed.\n`);
+    console.log(`\n✅ [RELEASE GATE PASSED] All offline migration safety checks AND live Supabase database checks (001, 002, 003, 004, 005) passed.\n`);
     process.exit(0);
   }
 }

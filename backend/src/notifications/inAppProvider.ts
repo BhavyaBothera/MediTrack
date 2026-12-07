@@ -17,11 +17,12 @@ export class InAppProvider implements NotificationProvider {
 
   async send(payload: NotificationPayload): Promise<DeliveryResult> {
     try {
-      // In-app notifications are stored in public.notifications
-      // Mark notification as delivered in DB
+      // In-app notifications are persisted in public.notifications.
+      // Touch updated_at to verify the row is writable without prematurely
+      // stamping 'delivered' before NotificationManager resolves all channels.
       const { error } = await this.client
         .from('notifications')
-        .update({ status: 'delivered' })
+        .update({ updated_at: new Date().toISOString() })
         .eq('id', payload.notificationId);
 
       if (error) {
@@ -29,7 +30,7 @@ export class InAppProvider implements NotificationProvider {
           channel: 'in_app',
           success: false,
           isTestMode: false,
-          error: error.message || 'Failed to update in-app notification status',
+          error: error.message || 'Failed to update in-app notification record',
         };
       }
 

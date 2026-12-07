@@ -1648,15 +1648,21 @@ async function runOfflineSchedulerSuite() {
         doseId: 'dose-missing-004',
         caretakerIds: [],
       });
+      const baseRpc21 = mockClient.rpc.bind(mockClient);
       const unmigratedRpcClient = {
         ...mockClient,
-        rpc: async (fnName: string) => ({
-          data: null,
-          error: {
-            code: 'PGRST202',
-            message: `Could not find the function public.${fnName} in the schema cache`,
-          },
-        }),
+        rpc: async (fnName: string, params: Record<string, any> = {}) => {
+          if (fnName === 'fenced_update_overdue_dispatch') {
+            return {
+              data: null,
+              error: {
+                code: 'PGRST202',
+                message: `Could not find the function public.${fnName} in the schema cache`,
+              },
+            };
+          }
+          return baseRpc21(fnName, params);
+        },
       };
       const stack = buildIsolatedStack(unmigratedRpcClient, 'missing-004');
       const sched = new MedicationScheduler({
@@ -1680,6 +1686,52 @@ async function runOfflineSchedulerSuite() {
       }
 
       assert('Test 21: Missing 004 RPC migration (PGRST202) fails closed with [DATABASE MIGRATION REQUIRED]', threw004Err);
+    }
+
+    {
+      // Test 22: Missing migration 005 RPC (PGRST202) fails closed in MedicationScheduler
+      const { mockClient, patientId } = seedOverdueFixture({
+        doseId: 'dose-missing-005',
+        caretakerIds: [],
+      });
+      const baseRpc22 = mockClient.rpc.bind(mockClient);
+      const unmigrated005Client = {
+        ...mockClient,
+        rpc: async (fnName: string, params: Record<string, any> = {}) => {
+          if (fnName === 'create_or_get_idempotent_notification') {
+            return {
+              data: null,
+              error: {
+                code: 'PGRST202',
+                message: `Could not find the function public.${fnName} in the schema cache`,
+              },
+            };
+          }
+          return baseRpc22(fnName, params);
+        },
+      };
+      const stack = buildIsolatedStack(unmigrated005Client, 'missing-005');
+      const sched = new MedicationScheduler({
+        client: unmigrated005Client,
+        scheduleService: stack.scheduleService,
+        notificationManager: stack.notifier,
+        notificationOutbox: stack.outbox,
+        workerId: 'worker-missing-005',
+      });
+
+      let threw005Err = false;
+      try {
+        await sched.processMedicationChecks({
+          patientIds: [patientId],
+          syntheticCapability: testCap,
+        });
+      } catch (err: any) {
+        threw005Err =
+          err.message.includes('[DATABASE MIGRATION REQUIRED]') &&
+          err.message.includes('005_notification_creation_idempotency.sql');
+      }
+
+      assert('Test 22: Missing 005 RPC migration (PGRST202) fails closed with [DATABASE MIGRATION REQUIRED]', threw005Err);
     }
   } finally {
     const violations = deactivateRealProviderTripwire();

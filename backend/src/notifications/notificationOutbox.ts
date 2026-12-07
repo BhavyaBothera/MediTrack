@@ -66,7 +66,7 @@ export class NotificationOutbox {
   private client: any;
   private forbidLiveExternalProviders: boolean;
   private syntheticOnlyMode: boolean;
-  private inFlightEnqueueMutex: Map<string, Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }>> = new Map();
+  private inFlightEnqueueMutex: Map<string, Promise<{ outboxId: string; state: OutboxState; status?: string; isDuplicate: boolean }>> = new Map();
 
   constructor(customWorkerId?: string, customClient?: any, options?: NotificationOutboxOptions) {
     this.workerId = customWorkerId || `worker_${process.pid}_${Math.random().toString(36).substring(2, 9)}`;
@@ -117,8 +117,12 @@ export class NotificationOutbox {
     type: string,
     recipientId: string,
     doseId?: string,
-    channel?: string
+    channel?: string,
+    recipientRole?: 'patient' | 'caretaker'
   ): string {
+    if (type === 'caretaker_overdue_alert' && recipientRole && doseId) {
+      return ['notif', type, recipientId, doseId, recipientRole, channel || 'all'].join(':');
+    }
     const parts = ['notif', type, recipientId, doseId || 'nodose', channel || 'all'];
     return parts.join(':');
   }
@@ -135,7 +139,7 @@ export class NotificationOutbox {
    *    Never silently falls back to unconstrained insertion.
    * 5. Completely eliminates check-then-insert race conditions across concurrent workers.
    */
-  async enqueue(params: EnqueueOutboxParams): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+  async enqueue(params: EnqueueOutboxParams): Promise<{ outboxId: string; state: OutboxState; status?: string; isDuplicate: boolean }> {
     if (this.syntheticOnlyMode) {
       throw new Error(
         `[TEST ISOLATION VIOLATION] Outbox "${this.workerId}" is in syntheticOnlyMode and refuses standard non-synthetic enqueue(). Use enqueueSyntheticTest().`
@@ -150,7 +154,7 @@ export class NotificationOutbox {
   async enqueueSyntheticTest(
     params: EnqueueOutboxParams,
     syntheticCapability: TrustedSyntheticTestCapability
-  ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+  ): Promise<{ outboxId: string; state: OutboxState; status?: string; isDuplicate: boolean }> {
     if (!isValidTrustedSyntheticCapability(syntheticCapability)) {
       throw new Error(
         '[SECURITY REJECTION] Refusing enqueueSyntheticTest(): A valid internal TrustedSyntheticTestCapability is required (and forbidden in production).'
@@ -162,7 +166,7 @@ export class NotificationOutbox {
   private async enqueueWithMutex(
     params: EnqueueOutboxParams,
     syntheticCapability?: TrustedSyntheticTestCapability
-  ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+  ): Promise<{ outboxId: string; state: OutboxState; status?: string; isDuplicate: boolean }> {
     const key = params.idempotencyKey;
 
     // Check if an enqueue operation for this idempotency key is already running in this process
@@ -172,6 +176,7 @@ export class NotificationOutbox {
       return {
         outboxId: existing.outboxId,
         state: existing.state,
+        status: existing.status,
         isDuplicate: true,
       };
     }
@@ -189,7 +194,7 @@ export class NotificationOutbox {
   private async executeAtomicEnqueue(
     params: EnqueueOutboxParams,
     syntheticCapability?: TrustedSyntheticTestCapability
-  ): Promise<{ outboxId: string; state: OutboxState; isDuplicate: boolean }> {
+  ): Promise<{ outboxId: string; state: OutboxState; status?: string; isDuplicate: boolean }> {
     const maxAttempts = params.maxAttempts || 3;
     const nowIso = new Date().toISOString();
     const nextRetryAt = params.holdUntil ? params.holdUntil.toISOString() : nowIso;
@@ -219,7 +224,8 @@ export class NotificationOutbox {
       const meta = existingLog.provider_response as OutboxMetadata | null;
       return {
         outboxId: existingLog.id,
-        state: meta?.outbox_state || (existingLog.status === 'delivered' ? 'delivered' : 'queued'),
+        state: meta?.outbox_state || (existingLog.status === 'delivered' || existingLog.status === 'simulated_test_mode' ? 'delivered' : 'queued'),
+        status: existingLog.status,
         isDuplicate: true,
       };
     }
@@ -250,7 +256,7 @@ export class NotificationOutbox {
       idempotency_key: params.idempotencyKey,
     };
 
-    // 2. Perform atomic insert with database-enforced idempotency_key constraint
+    // 2. Perform atomic insert with database-enforced idempotency_key & (notification_id, channel) constraints
     const { data: inserted, error } = await this.client
       .from('notification_delivery_logs')
       .insert(insertPayload)
@@ -258,20 +264,32 @@ export class NotificationOutbox {
       .single();
 
     if (error) {
-      // Postgres error 23505 = unique_violation (database unique constraint on idempotency_key)
+      // Postgres error 23505 = unique_violation (idempotency_key or uq_deliv_logs_notif_channel)
       const isUniqueConflict =
         error.code === '23505' ||
         error.message.includes('unique constraint') ||
         error.message.includes('idempotency_key') ||
+        error.message.includes('uq_deliv_logs_notif_channel') ||
         error.message.includes('duplicate key');
 
       if (isUniqueConflict) {
-        // Concurrent worker won race; safely retrieve the existing record using exact idempotency_key
-        const { data: existingConflict, error: conflictErr } = await this.client
+        // Concurrent worker won race; safely retrieve the existing record using exact idempotency_key or (notification_id, channel)
+        let { data: existingConflict, error: conflictErr } = await this.client
           .from('notification_delivery_logs')
           .select('id, status, provider_response')
           .eq('idempotency_key', params.idempotencyKey)
-          .single();
+          .maybeSingle();
+
+        if (!existingConflict && !conflictErr && params.notificationId && params.channel) {
+          const fallback = await this.client
+            .from('notification_delivery_logs')
+            .select('id, status, provider_response')
+            .eq('notification_id', params.notificationId)
+            .eq('channel', params.channel)
+            .maybeSingle();
+          existingConflict = fallback.data;
+          conflictErr = fallback.error;
+        }
 
         if (conflictErr || !existingConflict) {
           throw new Error(
@@ -283,7 +301,8 @@ export class NotificationOutbox {
         const meta = existingConflict.provider_response as OutboxMetadata | null;
         return {
           outboxId: existingConflict.id,
-          state: meta?.outbox_state || (existingConflict.status === 'delivered' ? 'delivered' : 'queued'),
+          state: meta?.outbox_state || (existingConflict.status === 'delivered' || existingConflict.status === 'simulated_test_mode' ? 'delivered' : 'queued'),
+          status: existingConflict.status,
           isDuplicate: true,
         };
       }
@@ -305,6 +324,7 @@ export class NotificationOutbox {
     return {
       outboxId: inserted.id,
       state: 'queued',
+      status: 'pending',
       isDuplicate: false,
     };
   }
@@ -642,7 +662,7 @@ export class NotificationOutbox {
     // are NEVER used as security boundaries.
     const isExplicitlySynthetic = verifyTrustedSyntheticOutboxMetadata(meta, job.notification_id);
 
-    if (isExplicitlySynthetic) {
+    if (isExplicitlySynthetic && job.channel !== 'in_app') {
       const attempts = (meta?.attempts || 0) + 1;
       const claimToken = meta?.claim_token;
       const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, job.notification_id);
@@ -743,12 +763,15 @@ export class NotificationOutbox {
 
       if (result.success) {
         // Successful delivery transition
+        const isSyntheticDelivery = Boolean(result.isTestMode || isExplicitlySynthetic);
+        const trustedSyntheticFlags = isExplicitlySynthetic
+          ? this.preserveTrustedSyntheticMetadata(meta, job.notification_id)
+          : { isSynthetic: false, isTestMode: false };
         const successMeta: OutboxMetadata = {
           ...meta,
           outbox_state: 'delivered',
           attempts,
-          isSynthetic: false,
-          isTestMode: false,
+          ...trustedSyntheticFlags,
           provider_response: result.providerResponse,
         };
 
@@ -756,7 +779,7 @@ export class NotificationOutbox {
         let updateQuery = this.client
           .from('notification_delivery_logs')
           .update({
-            status: result.isTestMode ? 'simulated_test_mode' : 'delivered',
+            status: isSyntheticDelivery ? 'simulated_test_mode' : 'delivered',
             attempts,
             provider_response: successMeta,
             delivered_at: new Date().toISOString(),
@@ -790,14 +813,23 @@ export class NotificationOutbox {
 
         // Parent notification update:
         // Live external delivery updates status to 'delivered'.
-        // Simulated external test mode updates status to 'sent' (NOT 'delivered').
-        const parentStatus = result.isTestMode ? 'sent' : 'delivered';
-        await this.client
+        // Simulated external test mode or in-app only updates status to 'sent' (NOT 'delivered').
+        const parentStatus = isSyntheticDelivery || job.channel === 'in_app' ? 'sent' : 'delivered';
+        let parentQuery = this.client
           .from('notifications')
           .update({ status: parentStatus })
           .eq('id', job.notification_id);
+        if (parentStatus === 'sent') {
+          parentQuery = parentQuery.in('status', ['queued', 'failed', 'sent']);
+        } else {
+          parentQuery = parentQuery.neq('status', 'read');
+        }
+        await parentQuery;
 
-        return result;
+        return {
+          ...result,
+          isTestMode: isSyntheticDelivery,
+        };
       } else {
         // Provider reported logical failure
         return await this.handleJobFailure(job, meta, attempts, maxAttempts, result.error || 'Provider returned unsuccessful');

@@ -423,6 +423,7 @@ export async function run(): Promise<void> {
       console.log('4. Run backend/migrations/002_outbox_idempotency.sql');
       console.log('5. Run backend/migrations/003_overdue_alert_reliability.sql');
       console.log('6. Run backend/migrations/004_overdue_dispatch_atomic_fencing.sql');
+      console.log('7. Run backend/migrations/005_notification_creation_idempotency.sql');
       console.log('======================================================\n');
       throw new Error(`[CONFIGURATION ERROR] Migration aborted: ${err.message}`);
     }
