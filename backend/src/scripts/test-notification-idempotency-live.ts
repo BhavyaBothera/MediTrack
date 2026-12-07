@@ -19,6 +19,89 @@ import { deriveAndValidateDatabaseTarget } from './migrate';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+interface PostgresLockEvidence {
+  waitEventType: string;
+  waitEvent: string;
+  blockingPids: number[];
+  lockType: string;
+  lockMode: string;
+  granted: boolean;
+}
+
+/**
+ * Deterministically waits for PostgreSQL catalogs (`pg_stat_activity`, `pg_locks`, and `pg_blocking_pids`)
+ * to prove that `blockedPid` is actively blocked waiting on a lock held by `blockerPid` prior to `COMMIT`.
+ */
+async function awaitPostgresLockWait(
+  connMon: Client,
+  blockerPid: number,
+  blockedPid: number,
+  hasBlockedResolved: () => boolean,
+  label: string,
+  timeoutMs = 10000
+): Promise<PostgresLockEvidence> {
+  const deadline = Date.now() + timeoutMs;
+  let lastObservation: any = null;
+
+  while (Date.now() < deadline) {
+    if (hasBlockedResolved()) {
+      throw new Error(
+        `[${label}] Blocked connection PID ${blockedPid} resolved prematurely before lock wait was observed`
+      );
+    }
+
+    const res = await connMon.query(
+      `
+      SELECT
+        a.state,
+        a.wait_event_type,
+        a.wait_event,
+        pg_blocking_pids(a.pid) AS blocking_pids,
+        COALESCE(l.locktype, '') AS locktype,
+        COALESCE(l.mode, '') AS lock_mode,
+        l.granted
+      FROM pg_stat_activity a
+      LEFT JOIN pg_locks l
+        ON l.pid = a.pid
+       AND l.granted = false
+      WHERE a.pid = $1
+      `,
+      [blockedPid]
+    );
+
+    const row = res.rows[0];
+    if (row) {
+      lastObservation = row;
+      const blockingPids = Array.isArray(row.blocking_pids)
+        ? row.blocking_pids.map((p: any) => Number(p))
+        : [];
+      const isLockWaiting =
+        row.state === 'active' &&
+        row.wait_event_type === 'Lock' &&
+        blockingPids.includes(blockerPid) &&
+        row.granted === false;
+
+      if (isLockWaiting && !hasBlockedResolved()) {
+        return {
+          waitEventType: String(row.wait_event_type),
+          waitEvent: String(row.wait_event || ''),
+          blockingPids,
+          lockType: String(row.locktype || ''),
+          lockMode: String(row.lock_mode || ''),
+          granted: Boolean(row.granted),
+        };
+      }
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+
+  throw new Error(
+    `[${label}] Timed out after ${timeoutMs}ms waiting for pg_stat_activity/pg_locks confirmation ` +
+    `(blockerPid=${blockerPid}, blockedPid=${blockedPid}, lastObservation=${JSON.stringify(lastObservation)})`
+  );
+}
+
 async function runLiveNotificationIdempotencySuite() {
   assertSafeExecutionEnvironment('Live Notification Idempotency & PostgreSQL Concurrency Suite');
 
@@ -254,25 +337,26 @@ async function runLiveNotificationIdempotencySuite() {
     }
 
     if (dbConfig) {
-      const connA = new Client({
+      const clientOpts = {
         host: dbConfig.host,
         port: dbConfig.port,
         user: dbConfig.user,
         password: dbConfig.password,
         database: dbConfig.database,
         ssl: dbConfig.ssl,
-      });
-      const connB = new Client({
-        host: dbConfig.host,
-        port: dbConfig.port,
-        user: dbConfig.user,
-        password: dbConfig.password,
-        database: dbConfig.database,
-        ssl: dbConfig.ssl,
-      });
+      };
+      const connA = new Client(clientOpts);
+      const connB = new Client(clientOpts);
+      const connMon = new Client(clientOpts);
 
       try {
-        await Promise.all([connA.connect(), connB.connect()]);
+        await Promise.all([connA.connect(), connB.connect(), connMon.connect()]);
+        const [pidARes, pidBRes] = await Promise.all([
+          connA.query('SELECT pg_backend_pid()::int AS pid'),
+          connB.query('SELECT pg_backend_pid()::int AS pid'),
+        ]);
+        const pidA = Number(pidARes.rows[0].pid);
+        const pidB = Number(pidBRes.rows[0].pid);
 
         // Seed overdue_alert_dispatches row for 004 FOR UPDATE contention test
         const claimTokenA = `pg_claim_a_${crypto.randomUUID()}`;
@@ -291,26 +375,42 @@ async function runLiveNotificationIdempotencySuite() {
         const dispId = dispInsert.rows[0].id;
 
         // 3a. True multi-connection FOR UPDATE contention on 004 RPC:
-        // connA starts UPDATE on scheduled_doses installing claimTokenB without committing;
-        // connB calls fenced_update_overdue_dispatch with stale claimTokenA and MUST block until connA commits,
-        // then observe claimTokenB and return fenced_out=true, rows_updated=0!
+        // connA acquires FOR UPDATE row lock by updating overdue_claim_token inside uncommitted BEGIN;
+        // connB calls fenced_update_overdue_dispatch with stale claimTokenA and MUST block inside PostgreSQL
+        // as confirmed via pg_stat_activity / pg_locks / pg_blocking_pids before connA commits.
         await connA.query('BEGIN');
         await connA.query(
           `UPDATE public.scheduled_doses SET overdue_claim_token = $1 WHERE id = $2`,
           [claimTokenB, dose.id]
         );
 
-        let connACommitStarted = false;
+        let connAResolved = false;
+        let connBResolved = false;
         const connBRpcPromise = connB
           .query(
             `SELECT * FROM public.fenced_update_overdue_dispatch($1::uuid, $2::text, $3::uuid, 'dispatched', NULL, 1, NULL, NOW())`,
             [dose.id, claimTokenA, dispId]
           )
-          .then(res => ({ res, resolvedAfterCommit: connACommitStarted }));
+          .then(
+            res => {
+              connBResolved = true;
+              return { res, resolvedAfterCommit: connAResolved };
+            },
+            err => {
+              connBResolved = true;
+              throw err;
+            }
+          );
 
-        // Allow time for connB to reach the row lock inside PostgreSQL
-        await new Promise(r => setTimeout(r, 250));
-        connACommitStarted = true;
+        const lockEvidence3a = await awaitPostgresLockWait(
+          connMon,
+          pidA,
+          pidB,
+          () => connBResolved,
+          'Case 3a: 004 fenced_update_overdue_dispatch FOR UPDATE'
+        );
+        const blockedBeforeCommit3a = !connBResolved;
+        connAResolved = true;
         await connA.query('COMMIT');
 
         const { res: rpcBRes, resolvedAfterCommit } = await connBRpcPromise;
@@ -318,18 +418,23 @@ async function runLiveNotificationIdempotencySuite() {
         const postBDisp = await connA.query(`SELECT status FROM public.overdue_alert_dispatches WHERE id = $1`, [dispId]);
 
         if (
+          blockedBeforeCommit3a &&
           resolvedAfterCommit &&
+          lockEvidence3a.waitEventType === 'Lock' &&
+          lockEvidence3a.blockingPids.includes(pidA) &&
+          lockEvidence3a.granted === false &&
           rpcBRow?.fenced_out === true &&
           rpcBRow?.rows_updated === 0 &&
           postBDisp.rows[0]?.status === 'pending'
         ) {
           assertPass(
-            'Real Postgres Connection A/B FOR UPDATE overlap blocked connB until connA committed and fenced stale claimTokenA cleanly'
+            'Real Postgres Connection A/B FOR UPDATE overlap proved lock wait in pg_stat_activity/pg_locks and fenced stale claimTokenA',
+            `blocker=${pidA}, blocked=${pidB}, wait=${lockEvidence3a.waitEventType}:${lockEvidence3a.waitEvent}, lockType=${lockEvidence3a.lockType}, mode=${lockEvidence3a.lockMode}`
           );
         } else {
           assertFail(
             'Real Postgres Connection A/B FOR UPDATE fencing check failed',
-            JSON.stringify({ resolvedAfterCommit, rpcBRow, dispStatus: postBDisp.rows[0]?.status })
+            JSON.stringify({ blockedBeforeCommit3a, resolvedAfterCommit, lockEvidence3a, rpcBRow, dispStatus: postBDisp.rows[0]?.status })
           );
         }
 
@@ -344,14 +449,31 @@ async function runLiveNotificationIdempotencySuite() {
         createdNotifIds.push(pgNotifIdA);
 
         let notifCommitStarted = false;
+        let notifBResolved = false;
         const pgNotifBPromise = connB
           .query(
             `SELECT * FROM public.create_or_get_idempotent_notification($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'initial_reminder', 'PG Overwrite', 'PG Body 2', 'critical', 'queued', $5::text)`,
             [patientId, patientId, dose.id, med.id, pgNotifKey]
           )
-          .then(res => ({ res, resolvedAfterCommit: notifCommitStarted }));
+          .then(
+            res => {
+              notifBResolved = true;
+              return { res, resolvedAfterCommit: notifCommitStarted };
+            },
+            err => {
+              notifBResolved = true;
+              throw err;
+            }
+          );
 
-        await new Promise(r => setTimeout(r, 250));
+        const lockEvidence3b = await awaitPostgresLockWait(
+          connMon,
+          pidA,
+          pidB,
+          () => notifBResolved,
+          'Case 3b: 005 create_or_get_idempotent_notification'
+        );
+        const blockedBeforeCommit3b = !notifBResolved;
         notifCommitStarted = true;
         await connA.query('COMMIT');
 
@@ -359,19 +481,24 @@ async function runLiveNotificationIdempotencySuite() {
         const pgRowB = pgNotifBRes.rows[0];
 
         if (
+          blockedBeforeCommit3b &&
           notifBlockedUntilCommit &&
+          lockEvidence3b.waitEventType === 'Lock' &&
+          lockEvidence3b.blockingPids.includes(pidA) &&
+          lockEvidence3b.granted === false &&
           pgNotifA.rows[0]?.created === true &&
           pgRowB?.created === false &&
           pgRowB?.notification_id === pgNotifIdA &&
           pgRowB?.notification?.title === 'PG Original'
         ) {
           assertPass(
-            'Real Postgres Connection A/B overlapping create_or_get_idempotent_notification transactions blocked on unique key and recovered original row without overwrite'
+            'Real Postgres Connection A/B create_or_get_idempotent_notification proved Lock wait in pg_stat_activity/pg_locks and recovered original row without overwrite',
+            `blocker=${pidA}, blocked=${pidB}, wait=${lockEvidence3b.waitEventType}:${lockEvidence3b.waitEvent}, lockType=${lockEvidence3b.lockType}, mode=${lockEvidence3b.lockMode}`
           );
         } else {
           assertFail(
             'Real Postgres Connection A/B notification creation contention check failed',
-            JSON.stringify({ notifBlockedUntilCommit, rowA: pgNotifA.rows[0], rowB: pgRowB })
+            JSON.stringify({ blockedBeforeCommit3b, notifBlockedUntilCommit, lockEvidence3b, rowA: pgNotifA.rows[0], rowB: pgRowB })
           );
         }
 
@@ -383,38 +510,67 @@ async function runLiveNotificationIdempotencySuite() {
           [pgNotifIdA, pgInAppKey, crypto.randomUUID()]
         );
 
-        const pgInAppBPromise = connB.query(
-          `SELECT * FROM public.claim_or_create_in_app_delivery($1::uuid, $2::text, 'pg-w-b', $3::text, '{"isSynthetic":true}'::jsonb, 3, 300000)`,
-          [pgNotifIdA, pgInAppKey, crypto.randomUUID()]
-        );
+        let inAppCommitStarted = false;
+        let inAppBResolved = false;
+        const pgInAppBPromise = connB
+          .query(
+            `SELECT * FROM public.claim_or_create_in_app_delivery($1::uuid, $2::text, 'pg-w-b', $3::text, '{"isSynthetic":true}'::jsonb, 3, 300000)`,
+            [pgNotifIdA, pgInAppKey, crypto.randomUUID()]
+          )
+          .then(
+            res => {
+              inAppBResolved = true;
+              return { res, resolvedAfterCommit: inAppCommitStarted };
+            },
+            err => {
+              inAppBResolved = true;
+              throw err;
+            }
+          );
 
-        await new Promise(r => setTimeout(r, 250));
+        const lockEvidence3c = await awaitPostgresLockWait(
+          connMon,
+          pidA,
+          pidB,
+          () => inAppBResolved,
+          'Case 3c: 005 claim_or_create_in_app_delivery'
+        );
+        const blockedBeforeCommit3c = !inAppBResolved;
+        inAppCommitStarted = true;
         await connA.query('COMMIT');
 
-        const pgInAppB = await pgInAppBPromise;
+        const { res: pgInAppB, resolvedAfterCommit: inAppBlockedUntilCommit } = await pgInAppBPromise;
         const inAppCountRes = await connA.query(
           `SELECT count(*)::int AS cnt FROM public.notification_delivery_logs WHERE notification_id = $1 AND channel = 'in_app'`,
           [pgNotifIdA]
         );
 
         if (
+          blockedBeforeCommit3c &&
+          inAppBlockedUntilCommit &&
+          lockEvidence3c.waitEventType === 'Lock' &&
+          lockEvidence3c.blockingPids.includes(pidA) &&
+          lockEvidence3c.granted === false &&
           pgInAppA.rows[0]?.action === 'execute' &&
           pgInAppB.rows[0]?.action === 'in_progress' &&
           pgInAppB.rows[0]?.log_id === pgInAppA.rows[0]?.log_id &&
           inAppCountRes.rows[0]?.cnt === 1
         ) {
           assertPass(
-            'Real Postgres Connection A/B overlapping claim_or_create_in_app_delivery returned in_progress to connB with exactly 1 in_app log row'
+            'Real Postgres Connection A/B claim_or_create_in_app_delivery proved Lock wait in pg_stat_activity/pg_locks and returned in_progress with exactly 1 in_app log row',
+            `blocker=${pidA}, blocked=${pidB}, wait=${lockEvidence3c.waitEventType}:${lockEvidence3c.waitEvent}, lockType=${lockEvidence3c.lockType}, mode=${lockEvidence3c.lockMode}`
           );
         } else {
           assertFail(
             'Real Postgres Connection A/B in_app contention check failed',
-            JSON.stringify({ inAppA: pgInAppA.rows[0], inAppB: pgInAppB.rows[0], cnt: inAppCountRes.rows[0]?.cnt })
+            JSON.stringify({ blockedBeforeCommit3c, inAppBlockedUntilCommit, lockEvidence3c, inAppA: pgInAppA.rows[0], inAppB: pgInAppB.rows[0], cnt: inAppCountRes.rows[0]?.cnt })
           );
         }
       } finally {
+        await connA.query('ROLLBACK').catch(() => {});
         await connA.end().catch(() => {});
         await connB.end().catch(() => {});
+        await connMon.end().catch(() => {});
       }
     }
   } catch (err: any) {

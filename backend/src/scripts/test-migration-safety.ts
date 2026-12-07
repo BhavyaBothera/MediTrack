@@ -15,6 +15,7 @@ import {
   ensureSchemaMigrationsTable,
   getAppliedMigrationVersions,
   runMigrations,
+  inspectMigration005DuplicatePreflightRest,
   AppliedMigration,
   run
 } from './migrate';
@@ -201,6 +202,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', offlineReason);
     assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', offlineReason);
     assertIncomplete('Live Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs verified on live database', offlineReason);
+    assertIncomplete('Live Check 5.11: Migration 005 read-only duplicate (notification_id, channel) preflight scan on live database', offlineReason);
     return;
   }
 
@@ -244,6 +246,7 @@ export async function runLiveSchemaVerificationGate(
     assertIncomplete('Live Check 5.7: Unique constraint uq_overdue_dose_recipient_role enforced on live database', unreachableReason);
     assertIncomplete('Live Check 5.9: Migration 004 RPC public.fenced_update_overdue_dispatch enforces atomic claim fencing on live database', unreachableReason);
     assertIncomplete('Live Check 5.10: Migration 005 notification & in-app idempotency schema and RPCs verified on live database', unreachableReason);
+    assertIncomplete('Live Check 5.11: Migration 005 read-only duplicate (notification_id, channel) preflight scan on live database', unreachableReason);
     return;
   }
 
@@ -526,6 +529,30 @@ export async function runLiveSchemaVerificationGate(
         assertPass('Live Check 5.4: Synthetic test fixtures cleaned up completely across all resources with zero errors');
       }
     }
+  }
+
+  // Check 5.11: Mandatory read-only duplicate (notification_id, channel) preflight scan on live DB
+  try {
+    const preflightReport = await inspectMigration005DuplicatePreflightRest(client);
+    if (preflightReport.clean) {
+      assertPass(
+        `Live Check 5.11: Migration 005 read-only duplicate preflight clean (${preflightReport.totalRowsScanned ?? 0} delivery log row(s) scanned, 0 duplicate (notification_id, channel) groups)`
+      );
+    } else {
+      assertFail(
+        'Live Check 5.11: Migration 005 read-only duplicate preflight detected unresolved (notification_id, channel) duplicates',
+        JSON.stringify({
+          duplicateGroupCount: preflightReport.duplicateGroupCount,
+          totalExtraDuplicateRows: preflightReport.totalExtraDuplicateRows,
+          sampleGroups: preflightReport.duplicateGroups.slice(0, 10),
+        })
+      );
+    }
+  } catch (preflightErr: any) {
+    assertFail(
+      'Live Check 5.11: Migration 005 read-only duplicate preflight scan failed',
+      preflightErr?.message || String(preflightErr)
+    );
   }
 
   // Check 5.5: Mandatory read-only schema inspection of scheduled_doses Migration 003 columns
@@ -1569,6 +1596,36 @@ async function runMigrationSafetyTests() {
     }
   }
 
+  // SQL Guard 3.8: Verify migration 005 executes a non-mutating duplicate preflight before uq_deliv_logs_notif_channel
+  {
+    const sql005 = fs.readFileSync(path.join(migrationsDir, '005_notification_creation_idempotency.sql'), 'utf-8');
+    const uqNotifEnd = sql005.indexOf('ADD CONSTRAINT uq_notifications_idempotency_key');
+    const preflightStart = uqNotifEnd >= 0 ? sql005.indexOf('DO $$', uqNotifEnd) : -1;
+    const preflightIdx = sql005.indexOf('[MIGRATION 005 PREFLIGHT BLOCKED]');
+    const uniqueIdx = sql005.indexOf('CREATE UNIQUE INDEX IF NOT EXISTS uq_deliv_logs_notif_channel');
+    const preflightSlice =
+      preflightStart >= 0 && uniqueIdx > preflightStart ? sql005.slice(preflightStart, uniqueIdx) : '';
+    const cleanedSlice = removeSqlComments(preflightSlice).replace(/\s+/g, ' ').toUpperCase();
+
+    if (
+      preflightStart >= 0 &&
+      preflightIdx > preflightStart &&
+      uniqueIdx > preflightIdx &&
+      cleanedSlice.includes('GROUP BY D.NOTIFICATION_ID, D.CHANNEL') &&
+      cleanedSlice.includes('HAVING COUNT(*) > 1') &&
+      cleanedSlice.includes('RAISE EXCEPTION') &&
+      !cleanedSlice.includes('DELETE ') &&
+      !cleanedSlice.includes('UPDATE ')
+    ) {
+      assertPass('SQL Guard 3.8: Migration 005 enforces read-only (notification_id, channel) duplicate preflight before unique index creation');
+    } else {
+      assertFail(
+        'SQL Guard 3.8: Migration 005 duplicate preflight missing or unsafe',
+        JSON.stringify({ preflightStart, preflightIdx, uniqueIdx })
+      );
+    }
+  }
+
   // =========================================================================
   // SUITE 4: Migration Checksum Integrity & Deterministic Sequencing
   // =========================================================================
@@ -1781,6 +1838,94 @@ async function runMigrationSafetyTests() {
       assertPass('Checksum 4.9: Migration failure safely executes ROLLBACK and aborts');
     } else {
       assertFail('Checksum 4.9: Rollback verification', `Rollback executed: ${rollbackExecuted}, Error: ${err.message}`);
+    }
+  }
+
+  // Preflight 4.10: Duplicate (notification_id, channel) rows block migration 005 cleanly WITHOUT deleting/merging rows
+  {
+    const logRowsFixture = [
+      { id: 'log-dup-1', notification_id: 'notif-dup-a', channel: 'email', created_at: '2026-01-01T00:00:00Z' },
+      { id: 'log-dup-2', notification_id: 'notif-dup-a', channel: 'email', created_at: '2026-01-01T00:01:00Z' },
+      { id: 'log-uniq-1', notification_id: 'notif-dup-a', channel: 'in_app', created_at: '2026-01-01T00:00:00Z' },
+    ];
+
+    class DuplicatePreflightPgClient extends MockPgClient {
+      async query(sql: string, params?: any[]): Promise<any> {
+        if (sql.includes("to_regclass('public.notification_delivery_logs')")) {
+          this.queries.push({ sql, params });
+          return { rowCount: 1, rows: [{ table_name: 'public.notification_delivery_logs' }] };
+        }
+        if (sql.includes('FROM public.notification_delivery_logs d') && sql.includes('HAVING COUNT(*) > 1')) {
+          this.queries.push({ sql, params });
+          return {
+            rowCount: 1,
+            rows: [
+              {
+                notification_id: 'notif-dup-a',
+                channel: 'email',
+                row_count: 2,
+                row_ids: ['log-dup-1', 'log-dup-2'],
+              },
+            ],
+          };
+        }
+        return super.query(sql, params);
+      }
+    }
+
+    const dupPgClient = new DuplicatePreflightPgClient();
+    for (const v of ['001', '002', '003', '004']) {
+      const f = files.find(name => name.startsWith(v))!;
+      const c = fs.readFileSync(path.join(migrationsDir, f), 'utf-8');
+      dupPgClient.schemaMigrations.set(v, {
+        version: v,
+        name: f,
+        checksum: crypto.createHash('sha256').update(c, 'utf-8').digest('hex'),
+        applied_at: new Date(),
+      });
+    }
+
+    let blockedMsg = '';
+    try {
+      await runMigrations(dupPgClient, migrationsDir);
+    } catch (err: any) {
+      blockedMsg = err.message || '';
+    }
+
+    const attemptedBeginOr005 = dupPgClient.queries.some(
+      q => q.sql.trim().toUpperCase() === 'BEGIN' || q.sql.includes('uq_deliv_logs_notif_channel')
+    );
+
+    const restMock = createMockSupabaseClient({ logs: logRowsFixture });
+    const restDupReport = await inspectMigration005DuplicatePreflightRest(restMock);
+
+    const cleanRestMock = createMockSupabaseClient({
+      logs: [
+        { id: 'log-clean-1', notification_id: 'notif-c-1', channel: 'email', created_at: '2026-01-01T00:00:00Z' },
+        { id: 'log-clean-2', notification_id: 'notif-c-1', channel: 'in_app', created_at: '2026-01-01T00:00:00Z' },
+      ],
+    });
+    const cleanRestReport = await inspectMigration005DuplicatePreflightRest(cleanRestMock);
+
+    if (
+      blockedMsg.includes('[MIGRATION 005 PREFLIGHT BLOCKED]') &&
+      blockedMsg.includes('notif-dup-a') &&
+      blockedMsg.includes('log-dup-1,log-dup-2') &&
+      !attemptedBeginOr005 &&
+      !restDupReport.clean &&
+      restDupReport.duplicateGroupCount === 1 &&
+      restDupReport.totalExtraDuplicateRows === 1 &&
+      restMock._store.notification_delivery_logs.length === 3 &&
+      cleanRestReport.clean
+    ) {
+      assertPass(
+        'Preflight 4.10: Duplicate (notification_id, channel) check reports affected IDs/counts, halts migration 005 before BEGIN, and never deletes or mutates rows'
+      );
+    } else {
+      assertFail(
+        'Preflight 4.10: Duplicate preflight blocker verification failed',
+        JSON.stringify({ blockedMsg, attemptedBeginOr005, restDupReport, remainingLogs: restMock._store.notification_delivery_logs.length, cleanRestReport })
+      );
     }
   }
 

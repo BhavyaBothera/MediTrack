@@ -44,6 +44,175 @@ export interface MigrationSummary {
   skippedVersions: string[];
 }
 
+export interface DeliveryLogChannelDuplicateGroup {
+  notificationId: string;
+  channel: string;
+  count: number;
+  rowIds: string[];
+}
+
+export interface Migration005PreflightReport {
+  clean: boolean;
+  totalRowsScanned?: number;
+  duplicateGroupCount: number;
+  totalExtraDuplicateRows: number;
+  duplicateGroups: DeliveryLogChannelDuplicateGroup[];
+}
+
+/**
+ * Pure read-only aggregation identifying duplicate (notification_id, channel) pairs
+ * without modifying or deleting any rows.
+ */
+export function findNotificationDeliveryLogChannelDuplicatesFromRows(
+  rows: Array<{ id?: string; notification_id?: string | null; channel?: string | null }>
+): Migration005PreflightReport {
+  const grouped = new Map<string, DeliveryLogChannelDuplicateGroup>();
+
+  for (const row of rows || []) {
+    if (!row?.notification_id || !row?.channel) continue;
+    const key = `${row.notification_id}::${row.channel}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count++;
+      if (row.id) existing.rowIds.push(String(row.id));
+    } else {
+      grouped.set(key, {
+        notificationId: String(row.notification_id),
+        channel: String(row.channel),
+        count: 1,
+        rowIds: row.id ? [String(row.id)] : [],
+      });
+    }
+  }
+
+  const duplicateGroups = Array.from(grouped.values())
+    .filter(g => g.count > 1)
+    .sort((a, b) => b.count - a.count || a.notificationId.localeCompare(b.notificationId));
+
+  const totalExtraDuplicateRows = duplicateGroups.reduce((acc, g) => acc + (g.count - 1), 0);
+
+  return {
+    clean: duplicateGroups.length === 0,
+    totalRowsScanned: rows.length,
+    duplicateGroupCount: duplicateGroups.length,
+    totalExtraDuplicateRows,
+    duplicateGroups,
+  };
+}
+
+export function formatMigration005PreflightError(report: Migration005PreflightReport): string {
+  const details = report.duplicateGroups
+    .slice(0, 25)
+    .map(
+      g =>
+        `(notification_id=${g.notificationId}, channel=${g.channel}, count=${g.count}, row_ids=[${g.rowIds.join(',')}])`
+    )
+    .join('; ');
+  return (
+    `[MIGRATION 005 PREFLIGHT BLOCKED] Found ${report.duplicateGroupCount} duplicate (notification_id, channel) group(s) ` +
+    `totaling ${report.totalExtraDuplicateRows} extra row(s) in public.notification_delivery_logs. ` +
+    `Resolve duplicates manually without automatic deletion before creating uq_deliv_logs_notif_channel. ` +
+    `Affected groups: ${details}`
+  );
+}
+
+/**
+ * Read-only PostgreSQL duplicate preflight before applying migration 005 (`uq_deliv_logs_notif_channel`).
+ */
+export async function inspectMigration005DuplicatePreflightPg(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<Migration005PreflightReport> {
+  const regRes = await client.query(
+    `SELECT to_regclass('public.notification_delivery_logs') AS table_name`
+  );
+  const tableExists = Boolean(regRes?.rows?.[0]?.table_name);
+  if (!tableExists) {
+    return {
+      clean: true,
+      duplicateGroupCount: 0,
+      totalExtraDuplicateRows: 0,
+      duplicateGroups: [],
+    };
+  }
+
+  const dupRes = await client.query(`
+    SELECT
+      d.notification_id::text AS notification_id,
+      d.channel::text AS channel,
+      COUNT(*)::int AS row_count,
+      ARRAY_AGG(d.id::text ORDER BY d.created_at ASC, d.id ASC) AS row_ids
+    FROM public.notification_delivery_logs d
+    WHERE d.notification_id IS NOT NULL
+      AND d.channel IS NOT NULL
+    GROUP BY d.notification_id, d.channel
+    HAVING COUNT(*) > 1
+    ORDER BY COUNT(*) DESC, d.notification_id ASC, d.channel ASC
+  `);
+
+  const duplicateGroups: DeliveryLogChannelDuplicateGroup[] = (dupRes?.rows || []).map((r: any) => ({
+    notificationId: String(r.notification_id),
+    channel: String(r.channel),
+    count: Number(r.row_count),
+    rowIds: Array.isArray(r.row_ids) ? r.row_ids.map(String) : [],
+  }));
+
+  return {
+    clean: duplicateGroups.length === 0,
+    duplicateGroupCount: duplicateGroups.length,
+    totalExtraDuplicateRows: duplicateGroups.reduce((acc, g) => acc + (g.count - 1), 0),
+    duplicateGroups,
+  };
+}
+
+export async function assertMigration005PreflightCleanPg(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<Migration005PreflightReport> {
+  const report = await inspectMigration005DuplicatePreflightPg(client);
+  if (!report.clean) {
+    throw new Error(formatMigration005PreflightError(report));
+  }
+  return report;
+}
+
+/**
+ * Read-only paginated Supabase/PostgREST preflight check for duplicate (notification_id, channel) pairs.
+ * Never mutates, deletes, or merges any rows.
+ */
+export async function inspectMigration005DuplicatePreflightRest(
+  supabaseClient: any,
+  pageSize = 1000
+): Promise<Migration005PreflightReport> {
+  const allRows: Array<{ id?: string; notification_id?: string | null; channel?: string | null }> = [];
+  let offset = 0;
+
+  while (true) {
+    const query = supabaseClient
+      .from('notification_delivery_logs')
+      .select('id, notification_id, channel, created_at')
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true });
+
+    const { data, error } =
+      typeof query.range === 'function'
+        ? await query.range(offset, offset + pageSize - 1)
+        : await query;
+
+    if (error) {
+      throw new Error(`Failed reading notification_delivery_logs for 005 duplicate preflight: ${error.message}`);
+    }
+
+    const batch = data || [];
+    allRows.push(...batch);
+
+    if (typeof query.range !== 'function' || batch.length < pageSize) {
+      break;
+    }
+    offset += pageSize;
+  }
+
+  return findNotificationDeliveryLogChannelDuplicatesFromRows(allRows);
+}
+
 /**
  * Sanitizes connection strings, passwords, and sensitive parameters from error messages.
  */
@@ -373,6 +542,10 @@ export async function runMigrations(
       continue;
     }
 
+    if (version === '005') {
+      await assertMigration005PreflightCleanPg(client);
+    }
+
     console.log(`[Migration] Applying version ${version} (${file}, sha256: ${checksum.substring(0, 12)}...)...`);
 
     await client.query('BEGIN');
@@ -458,8 +631,26 @@ export async function run(): Promise<void> {
   }
 }
 
+export async function runReadOnlyPreflight005(): Promise<Migration005PreflightReport> {
+  assertSafeExecutionEnvironment('Migration 005 Read-Only Duplicate Preflight');
+
+  const { supabaseAdmin } = await import('../config/supabase');
+  const report = await inspectMigration005DuplicatePreflightRest(supabaseAdmin);
+  console.log('--- Migration 005 Read-Only Duplicate (notification_id, channel) Preflight ---');
+  console.log(
+    `Rows scanned: ${report.totalRowsScanned ?? 'N/A'}, Duplicate groups: ${report.duplicateGroupCount}, Extra rows: ${report.totalExtraDuplicateRows}`
+  );
+  if (!report.clean) {
+    console.error(formatMigration005PreflightError(report));
+    throw new Error(formatMigration005PreflightError(report));
+  }
+  console.log('✓ Preflight CLEAN: zero duplicate (notification_id, channel) rows present.');
+  return report;
+}
+
 if (require.main === module) {
-  run().catch((err) => {
+  const runner = process.argv.includes('--preflight-005') ? runReadOnlyPreflight005 : run;
+  runner().catch((err) => {
     console.error('Migration aborted:', sanitizeErrorMessage(err.message || String(err)));
     process.exit(1);
   });

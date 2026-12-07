@@ -8,6 +8,7 @@ import {
   isValidTrustedSyntheticCapability,
   verifyTrustedSyntheticOutboxMetadata,
 } from './syntheticTestBoundary';
+import { reconcileNotificationAggregateStatus } from './aggregateStatus';
 
 export type OutboxState =
   | 'queued'
@@ -711,10 +712,7 @@ export class NotificationOutbox {
         };
       }
 
-      await this.client
-        .from('notifications')
-        .update({ status: 'sent' })
-        .eq('id', job.notification_id);
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
 
       return {
         channel: job.channel,
@@ -811,20 +809,10 @@ export class NotificationOutbox {
           };
         }
 
-        // Parent notification update:
-        // Live external delivery updates status to 'delivered'.
-        // Simulated external test mode or in-app only updates status to 'sent' (NOT 'delivered').
-        const parentStatus = isSyntheticDelivery || job.channel === 'in_app' ? 'sent' : 'delivered';
-        let parentQuery = this.client
-          .from('notifications')
-          .update({ status: parentStatus })
-          .eq('id', job.notification_id);
-        if (parentStatus === 'sent') {
-          parentQuery = parentQuery.in('status', ['queued', 'failed', 'sent']);
-        } else {
-          parentQuery = parentQuery.neq('status', 'read');
-        }
-        await parentQuery;
+        // Reconcile parent notification status across all intended/persisted channels:
+        // only promotes to 'delivered' when every channel completed without pending/failed siblings
+        // and at least one live external channel delivered, while never overwriting 'read'.
+        await reconcileNotificationAggregateStatus(this.client, job.notification_id);
 
         return {
           ...result,
@@ -895,6 +883,8 @@ export class NotificationOutbox {
         };
       }
 
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
+
       console.warn(
         `[NotificationOutbox] Job ${job.id} failed attempt ${attempts}/${maxAttempts}: ${errorMessage}. ` +
         `Retry scheduled in ${Math.round(backoffMs / 1000)}s (at ${nextRetryAt}).`
@@ -946,10 +936,7 @@ export class NotificationOutbox {
         };
       }
 
-      await this.client
-        .from('notifications')
-        .update({ status: 'failed' })
-        .eq('id', job.notification_id);
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
 
       console.error(
         `[NotificationOutbox] 🚨 Job ${job.id} transitioned to DEAD_LETTER after ${attempts} failed attempts: ${errorMessage}`

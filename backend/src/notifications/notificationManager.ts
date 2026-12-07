@@ -14,6 +14,7 @@ import {
   isLiveExternalProvider,
   isValidTrustedSyntheticCapability,
 } from './syntheticTestBoundary';
+import { reconcileNotificationAggregateStatus } from './aggregateStatus';
 
 export interface QuietHoursEvaluation {
   inQuietHours: boolean;
@@ -584,9 +585,18 @@ export class NotificationManager {
     }
 
     const results: DeliveryResult[] = [];
-    let hasHeld = false;
+    const pendingExternalExecutions: Array<{
+      channel: string;
+      provider: NotificationProvider;
+      outboxId: string;
+      idempotencyKey: string;
+      recipientAddress?: string;
+    }> = [];
+    const queuedOutboxIds = new Set<string>();
 
-    // 5. Dispatch / enqueue per channel
+    // 5a. Persist/enqueue all intended channels before executing external dispatches so multi-channel
+    // logs exist upfront and early channel completions cannot falsely promote aggregate status to 'delivered'
+    // while sibling channels remain pending or in progress.
     for (const channel of targetChannels) {
       const provider = this.providers.get(channel);
       if (!provider) continue;
@@ -653,7 +663,6 @@ export class NotificationManager {
       // External Channels: Check Quiet Hours
       // Critical alerts bypass quiet hours; non-critical alerts are queued and held until quiet hours end
       if (!isCritical && quietEval.inQuietHours) {
-        hasHeld = true;
         console.log(
           `[NotificationManager] User ${params.recipientId} in quiet hours (${preferences?.quiet_hours_start}-${preferences?.quiet_hours_end} ${recipientTimezone}). Holding ${channel} until ${quietEval.quietEndUtc?.toISOString()}.`
         );
@@ -684,7 +693,7 @@ export class NotificationManager {
         continue;
       }
 
-      // External Channels: Immediate dispatch through persistent outbox
+      // External Channels: Enqueue in persistent outbox before execution
       try {
         const { outboxId, state: existingState, status: existingLogStatus, isDuplicate } = isSynthetic
           ? await this.outbox.enqueueSyntheticTest(enqueuePayload, syntheticCapability!)
@@ -712,16 +721,17 @@ export class NotificationManager {
           }
 
           if (existingState === 'queued') {
-            const recoveredClaim = await this.outbox.claimSingleJob(outboxId, idempotencyKey);
-            if (recoveredClaim) {
-              const recoveredRes = await this.outbox.executeJob(
-                recoveredClaim,
+            if (!queuedOutboxIds.has(outboxId)) {
+              queuedOutboxIds.add(outboxId);
+              pendingExternalExecutions.push({
+                channel,
                 provider,
-                preferences?.push_subscription
-              );
-              results.push(recoveredRes);
-              continue;
+                outboxId,
+                idempotencyKey,
+                recipientAddress,
+              });
             }
+            continue;
           }
 
           results.push({
@@ -735,7 +745,6 @@ export class NotificationManager {
               outbox_id: outboxId,
               outbox_state: existingState,
               in_progress:
-                existingState === 'queued' ||
                 existingState === 'processing' ||
                 existingState === 'retry_scheduled',
             },
@@ -743,72 +752,74 @@ export class NotificationManager {
           continue;
         }
 
-        // Atomically claim the enqueued job using conditional CAS before calling provider (P0-2)
-        const claimedJob = await this.outbox.claimSingleJob(outboxId, idempotencyKey);
+        if (!queuedOutboxIds.has(outboxId)) {
+          queuedOutboxIds.add(outboxId);
+          pendingExternalExecutions.push({
+            channel,
+            provider,
+            outboxId,
+            idempotencyKey,
+            recipientAddress,
+          });
+        }
+      } catch (enqueueErr: any) {
+        console.error(`[NotificationManager] Error enqueueing outbox for ${channel}:`, enqueueErr.message);
+        results.push({
+          channel: channel as any,
+          success: false,
+          isTestMode: isSynthetic,
+          error: enqueueErr.message,
+        });
+      }
+    }
+
+    // Reconcile once after initial in-app + enqueue phase (reflects 'queued' or partial 'sent' before external sends)
+    if (pendingExternalExecutions.length > 0) {
+      await reconcileNotificationAggregateStatus(this.client, notificationId, results);
+    }
+
+    // 5b. Atomically claim and execute ready queued external jobs
+    for (const item of pendingExternalExecutions) {
+      try {
+        const claimedJob = await this.outbox.claimSingleJob(item.outboxId, item.idempotencyKey);
         if (!claimedJob) {
           console.log(
-            `[NotificationManager] Job ${outboxId} was already claimed by background worker or another runner. ` +
+            `[NotificationManager] Job ${item.outboxId} was already claimed by background worker or another runner. ` +
             `Skipping immediate provider dispatch to prevent duplicate external messages.`
           );
           results.push({
-            channel: channel as any,
+            channel: item.channel as any,
             success: false,
             isTestMode: isSynthetic,
-            recipientAddress,
-            error: `Job ${outboxId} is already claimed by another worker`,
+            recipientAddress: item.recipientAddress,
+            error: `Job ${item.outboxId} is already claimed by another worker`,
             providerResponse: {
               deduplicated: true,
               in_progress: true,
-              outbox_id: outboxId,
+              outbox_id: item.outboxId,
             },
           });
           continue;
         }
 
-        const execResult = await this.outbox.executeJob(claimedJob, provider, preferences?.push_subscription);
+        const execResult = await this.outbox.executeJob(claimedJob, item.provider, preferences?.push_subscription);
         results.push(execResult);
       } catch (sendErr: any) {
-        console.error(`[NotificationManager] Error processing outbox for ${channel}:`, sendErr.message);
+        console.error(`[NotificationManager] Error executing outbox for ${item.channel}:`, sendErr.message);
         results.push({
-          channel: channel as any,
+          channel: item.channel as any,
           success: false,
           isTestMode: isSynthetic,
+          recipientAddress: item.recipientAddress,
           error: sendErr.message,
         });
       }
     }
 
-    // Update overall notification status safely without falsely marking in-progress jobs delivered
-    // or downgrading an already-completed or read notification.
-    const hasLiveExternal = results.some(r => r.channel !== 'in_app' && r.success && !r.isTestMode);
-    const anySuccess = results.some(r => r.success);
-    const hasInProgress = results.some(
-      r => !r.success && Boolean(r.providerResponse?.in_progress)
-    );
-    const finalStatus = hasLiveExternal
-      ? 'delivered'
-      : hasHeld
-      ? 'queued'
-      : anySuccess
-      ? 'sent'
-      : hasInProgress
-      ? 'queued'
-      : 'failed';
-
-    let statusUpdateQuery = this.client
-      .from('notifications')
-      .update({ status: finalStatus })
-      .eq('id', notificationId);
-
-    if (finalStatus === 'delivered') {
-      statusUpdateQuery = statusUpdateQuery.neq('status', 'read');
-    } else if (finalStatus === 'sent') {
-      statusUpdateQuery = statusUpdateQuery.in('status', ['queued', 'failed', 'sent']);
-    } else {
-      statusUpdateQuery = statusUpdateQuery.eq('status', 'queued');
-    }
-
-    await statusUpdateQuery;
+    // Reconcile overall notification aggregate status from persisted per-channel delivery logs
+    // and immediate dispatch outcomes without marking partial/in-progress/held deliveries as 'delivered'
+    // or overwriting terminal 'read' status.
+    await reconcileNotificationAggregateStatus(this.client, notificationId, results);
 
     return { notificationId, results };
   }

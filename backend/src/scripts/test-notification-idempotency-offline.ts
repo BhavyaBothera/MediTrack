@@ -736,6 +736,537 @@ async function runOfflineNotificationIdempotencySuite() {
     }
 
     // -------------------------------------------------------------------------
+    // AGGREGATE NOTIFICATION STATUS SEMANTICS (ALL 8 LIFECYCLE SCENARIOS)
+    // -------------------------------------------------------------------------
+    console.log('\n--- Aggregate Notification Status Semantics (8 Scenarios) ---');
+    {
+      class ControllableMockSmsProvider implements NotificationProvider {
+        channelName = 'sms' as const;
+        readonly isMockOrSandbox = true;
+        public calls = 0;
+        public shouldFail = false;
+        public onBeforeSend?: () => Promise<void>;
+
+        isConfigured(): boolean {
+          return true;
+        }
+
+        async send(payload: NotificationPayload): Promise<DeliveryResult> {
+          this.calls++;
+          if (this.onBeforeSend) {
+            await this.onBeforeSend();
+          }
+          if (this.shouldFail) {
+            return {
+              channel: 'sms',
+              success: false,
+              isTestMode: false,
+              recipientAddress: payload.recipientAddress,
+              error: `Simulated SMS failure (attempt ${this.calls})`,
+            };
+          }
+          return {
+            channel: 'sms',
+            success: true,
+            isTestMode: false,
+            recipientAddress: payload.recipientAddress,
+            providerResponse: { messageSid: `mock-sms-${this.calls}` },
+          };
+        }
+      }
+
+      // 1. Email delivered, SMS in progress -> must NOT mark 'delivered' (stays 'sent' until SMS finishes)
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-1', email: 'agg1@synthetic.invalid', phone: '+919800000001', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-1', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+        });
+        const emailProv = new ControllableMockEmailProvider();
+        const smsProv = new ControllableMockSmsProvider();
+
+        let arrivedSms!: () => void;
+        const smsArrived = new Promise<void>(r => { arrivedSms = r; });
+        let releaseSms!: () => void;
+        const smsGate = new Promise<void>(r => { releaseSms = r; });
+        smsProv.onBeforeSend = async () => {
+          arrivedSms();
+          await smsGate;
+        };
+
+        const mgr = new NotificationManager(
+          mockClient,
+          new NotificationOutbox('agg-1', mockClient, { forbidLiveExternalProviders: true }),
+          new Map<string, NotificationProvider>([['email', emailProv], ['sms', smsProv]]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+
+        const sendPromise = mgr.notifyUser({
+          recipientId: 'agg-pat-1',
+          patientId: 'agg-pat-1',
+          doseId: 'dose-agg-1',
+          type: 'initial_reminder',
+          title: 'Multi-channel Reminder',
+          message: 'Email then SMS',
+          channelsOverride: ['email', 'sms'],
+        });
+
+        await smsArrived;
+        const midNotif = { ...mockClient._store.notifications[0] };
+        const midEmailLog = { ...mockClient._store.notification_delivery_logs.find(l => l.channel === 'email') };
+        const midSmsLog = { ...mockClient._store.notification_delivery_logs.find(l => l.channel === 'sms') };
+
+        releaseSms();
+        await sendPromise;
+        const finalNotif = mockClient._store.notifications[0];
+
+        assert(
+          'Aggregate 1: Email delivered while SMS is in progress holds status at "sent" (never falsely "delivered"), then promotes to "delivered" on completion',
+          midEmailLog.status === 'delivered' &&
+            midSmsLog.status === 'pending' &&
+            midNotif.status === 'sent' &&
+            midNotif.status !== 'delivered' &&
+            finalNotif.status === 'delivered',
+          JSON.stringify({ midStatus: midNotif.status, midEmail: midEmailLog.status, midSms: midSmsLog.status, finalStatus: finalNotif.status })
+        );
+      }
+
+      // 2. Email delivered, SMS failed (dead_letter) -> stays 'sent' (neither 'delivered' nor overwritten to 'failed')
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-2', email: 'agg2@synthetic.invalid', phone: '+919800000002', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-2', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+        });
+        const emailProv = new ControllableMockEmailProvider();
+        const smsProv = new ControllableMockSmsProvider();
+        smsProv.shouldFail = true;
+        const outbox = new NotificationOutbox('agg-2', mockClient, { forbidLiveExternalProviders: true });
+        const providers = new Map<string, NotificationProvider>([['email', emailProv], ['sms', smsProv]]);
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-2',
+          patientId: 'agg-pat-2',
+          doseId: 'dose-agg-2',
+          type: 'initial_reminder',
+          title: 'Email OK SMS Fail',
+          message: 'Partial failure check',
+          channelsOverride: ['email', 'sms'],
+        });
+
+        for (let i = 0; i < 2; i++) {
+          const smsLog = mockClient._store.notification_delivery_logs.find(l => l.channel === 'sms');
+          if (smsLog?.provider_response?.next_retry_at) {
+            smsLog.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
+          }
+          await outbox.processPending(providers, 10);
+        }
+
+        const emailLog = mockClient._store.notification_delivery_logs.find(l => l.channel === 'email');
+        const smsLogFinal = mockClient._store.notification_delivery_logs.find(l => l.channel === 'sms');
+        const finalNotif = mockClient._store.notifications[0];
+
+        assert(
+          'Aggregate 2: Email delivered + SMS dead_letter preserves per-channel truth and sets partial aggregate status "sent" (neither "delivered" nor "failed")',
+          emailLog?.status === 'delivered' &&
+            smsLogFinal?.status === 'failed' &&
+            smsLogFinal?.provider_response?.outbox_state === 'dead_letter' &&
+            finalNotif?.status === 'sent',
+          JSON.stringify({ emailStatus: emailLog?.status, smsStatus: smsLogFinal?.status, smsState: smsLogFinal?.provider_response?.outbox_state, notifStatus: finalNotif?.status })
+        );
+      }
+
+      // 3. In-app delivered, email in progress / retrying -> status 'sent' (never 'delivered'), then 'delivered' when email succeeds
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-3', email: 'agg3@synthetic.invalid', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-3', in_app_enabled: true, email_enabled: true }],
+        });
+        const inAppProv = new ControllableMockInAppProvider(mockClient);
+        const emailProv = new ControllableMockEmailProvider();
+
+        let arrivedEmail!: () => void;
+        const emailArrived = new Promise<void>(r => { arrivedEmail = r; });
+        let releaseEmail!: () => void;
+        const emailGate = new Promise<void>(r => { releaseEmail = r; });
+        emailProv.onBeforeSend = async () => {
+          if (emailProv.calls === 1) {
+            arrivedEmail();
+            await emailGate;
+            throw new Error('Temporary SMTP timeout');
+          }
+        };
+
+        const outbox = new NotificationOutbox('agg-3', mockClient, { forbidLiveExternalProviders: true });
+        const providers = new Map<string, NotificationProvider>([['in_app', inAppProv], ['email', emailProv]]);
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+
+        const p = mgr.notifyUser({
+          recipientId: 'agg-pat-3',
+          patientId: 'agg-pat-3',
+          doseId: 'dose-agg-3',
+          type: 'initial_reminder',
+          title: 'InApp Then Email',
+          message: 'Check in-app + pending email',
+          channelsOverride: ['in_app', 'email'],
+        });
+
+        await emailArrived;
+        const midNotif = { ...mockClient._store.notifications[0] };
+        releaseEmail();
+        await p;
+        const retryNotif = { ...mockClient._store.notifications[0] };
+
+        const emailLogRetry = mockClient._store.notification_delivery_logs.find(l => l.channel === 'email');
+        emailLogRetry.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
+        await outbox.processPending(providers, 10);
+        const healedNotif = mockClient._store.notifications[0];
+
+        assert(
+          'Aggregate 3: In-app delivered while email is in progress/retrying stays "sent", then promotes to "delivered" when email succeeds',
+          midNotif.status === 'sent' &&
+            retryNotif.status === 'sent' &&
+            emailLogRetry.status === 'pending' &&
+            healedNotif.status === 'delivered',
+          JSON.stringify({ midStatus: midNotif.status, retryStatus: retryNotif.status, healedStatus: healedNotif.status })
+        );
+      }
+
+      // 4. Email & SMS both delivered -> 'delivered'
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-4', email: 'agg4@synthetic.invalid', phone: '+919800000004', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-4', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+        });
+        const mgr = new NotificationManager(
+          mockClient,
+          new NotificationOutbox('agg-4', mockClient, { forbidLiveExternalProviders: true }),
+          new Map<string, NotificationProvider>([
+            ['email', new ControllableMockEmailProvider()],
+            ['sms', new ControllableMockSmsProvider()],
+          ]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-4',
+          patientId: 'agg-pat-4',
+          doseId: 'dose-agg-4',
+          type: 'initial_reminder',
+          title: 'Both Delivered',
+          message: 'Email and SMS',
+          channelsOverride: ['email', 'sms'],
+        });
+        const logs = mockClient._store.notification_delivery_logs;
+        assert(
+          'Aggregate 4: Email & SMS both delivered sets aggregate status to "delivered"',
+          logs.length === 2 &&
+            logs.every(l => l.status === 'delivered') &&
+            mockClient._store.notifications[0]?.status === 'delivered'
+        );
+      }
+
+      // 5. All channels failed -> 'failed'
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-5', email: 'agg5@synthetic.invalid', phone: '+919800000005', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-5', in_app_enabled: true, email_enabled: true, sms_enabled: true }],
+        });
+        const inAppProv = new ControllableMockInAppProvider(mockClient);
+        inAppProv.shouldFail = true;
+        const emailProv = new ControllableMockEmailProvider();
+        emailProv.shouldFail = true;
+        const smsProv = new ControllableMockSmsProvider();
+        smsProv.shouldFail = true;
+        const outbox = new NotificationOutbox('agg-5', mockClient, { forbidLiveExternalProviders: true });
+        const providers = new Map<string, NotificationProvider>([
+          ['in_app', inAppProv],
+          ['email', emailProv],
+          ['sms', smsProv],
+        ]);
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-5',
+          patientId: 'agg-pat-5',
+          doseId: 'dose-agg-5',
+          type: 'initial_reminder',
+          title: 'All Fail',
+          message: 'All channels fail',
+          channelsOverride: ['in_app', 'email', 'sms'],
+        });
+
+        // Exhaust outbox retries into dead_letter
+        for (let i = 0; i < 2; i++) {
+          for (const l of mockClient._store.notification_delivery_logs) {
+            if (l.provider_response?.next_retry_at) {
+              l.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
+            }
+          }
+          await outbox.processPending(providers, 10);
+        }
+
+        const finalLogs = mockClient._store.notification_delivery_logs;
+        assert(
+          'Aggregate 5: All channels failing sets aggregate notification status to "failed"',
+          finalLogs.filter(l => l.channel !== 'in_app').every(l => l.status === 'failed') &&
+            mockClient._store.notifications[0]?.status === 'failed'
+        );
+      }
+
+      // 6. Notification already marked 'read' -> preserved across outbox delivery, dead-letter failure, and retries
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-6', email: 'agg6@synthetic.invalid', phone: '+919800000006', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-6', in_app_enabled: true, email_enabled: true, sms_enabled: true }],
+          notifications: [
+            {
+              id: 'notif-agg-read-1',
+              recipient_id: 'agg-pat-6',
+              patient_id: 'agg-pat-6',
+              dose_id: 'dose-agg-6',
+              type: 'initial_reminder',
+              title: 'Already Read',
+              message: 'Read notification',
+              severity: 'info',
+              status: 'read',
+              is_read: true,
+              idempotency_key: 'notif:initial_reminder:agg-pat-6:dose-agg-6',
+            },
+          ],
+          logs: [
+            {
+              id: 'log-agg-read-email',
+              notification_id: 'notif-agg-read-1',
+              channel: 'email',
+              recipient_address: 'agg6@synthetic.invalid',
+              status: 'pending',
+              attempts: 0,
+              idempotency_key: 'notif:initial_reminder:agg-pat-6:dose-agg-6:email',
+              provider_response: {
+                outbox_state: 'queued',
+                idempotency_key: 'notif:initial_reminder:agg-pat-6:dose-agg-6:email',
+                attempts: 0,
+                max_attempts: 3,
+                next_retry_at: new Date(Date.now() - 1000).toISOString(),
+              },
+            },
+            {
+              id: 'log-agg-read-sms',
+              notification_id: 'notif-agg-read-1',
+              channel: 'sms',
+              recipient_address: '+919800000006',
+              status: 'pending',
+              attempts: 2,
+              idempotency_key: 'notif:initial_reminder:agg-pat-6:dose-agg-6:sms',
+              provider_response: {
+                outbox_state: 'retry_scheduled',
+                idempotency_key: 'notif:initial_reminder:agg-pat-6:dose-agg-6:sms',
+                attempts: 2,
+                max_attempts: 3,
+                next_retry_at: new Date(Date.now() - 1000).toISOString(),
+              },
+            },
+          ],
+        });
+
+        const outbox = new NotificationOutbox('agg-6', mockClient, { forbidLiveExternalProviders: true });
+        const smsProv = new ControllableMockSmsProvider();
+        smsProv.shouldFail = true;
+        const providers = new Map<string, NotificationProvider>([
+          ['in_app', new ControllableMockInAppProvider(mockClient)],
+          ['email', new ControllableMockEmailProvider()],
+          ['sms', smsProv],
+        ]);
+
+        // Process email (succeeds) and sms (exhausts to dead_letter)
+        await outbox.processPending(providers, 10);
+        const statusAfterOutbox = mockClient._store.notifications[0].status;
+
+        // Also invoke notifyUser retry -> must preserve 'read'
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-6',
+          patientId: 'agg-pat-6',
+          doseId: 'dose-agg-6',
+          type: 'initial_reminder',
+          title: 'Already Read',
+          message: 'Read notification',
+        });
+
+        const emailLog = mockClient._store.notification_delivery_logs.find(l => l.channel === 'email');
+        const smsLog = mockClient._store.notification_delivery_logs.find(l => l.channel === 'sms');
+
+        assert(
+          'Aggregate 6: Already "read" notification stays "read" across external delivery completion, dead_letter exhaustion, and retry',
+          statusAfterOutbox === 'read' &&
+            mockClient._store.notifications[0].status === 'read' &&
+            emailLog?.status === 'delivered' &&
+            smsLog?.status === 'failed'
+        );
+      }
+
+      // 7. Quiet-hours-held external channel -> external-only held stays 'queued'; in_app + held stays 'sent' (never 'delivered') until release
+      {
+        const mockClient7a = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-7a', email: 'agg7a@synthetic.invalid', timezone: 'UTC' }],
+          preferences: [{ user_id: 'agg-pat-7a', in_app_enabled: false, email_enabled: true, quiet_hours_start: '00:00', quiet_hours_end: '23:59' }],
+        });
+        const emailProv7a = new ControllableMockEmailProvider();
+        const mgr7a = new NotificationManager(
+          mockClient7a,
+          new NotificationOutbox('agg-7a', mockClient7a, { forbidLiveExternalProviders: true }),
+          new Map<string, NotificationProvider>([['email', emailProv7a]]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+        await mgr7a.notifyUser({
+          recipientId: 'agg-pat-7a',
+          patientId: 'agg-pat-7a',
+          doseId: 'dose-agg-7a',
+          type: 'initial_reminder',
+          title: 'Quiet Only External',
+          message: 'Held in quiet hours',
+          severity: 'info',
+          channelsOverride: ['email'],
+        });
+
+        const mockClient7b = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-7b', email: 'agg7b@synthetic.invalid', timezone: 'UTC' }],
+          preferences: [{ user_id: 'agg-pat-7b', in_app_enabled: true, email_enabled: true, quiet_hours_start: '00:00', quiet_hours_end: '23:59' }],
+        });
+        const emailProv7b = new ControllableMockEmailProvider();
+        const outbox7b = new NotificationOutbox('agg-7b', mockClient7b, { forbidLiveExternalProviders: true });
+        const providers7b = new Map<string, NotificationProvider>([
+          ['in_app', new ControllableMockInAppProvider(mockClient7b)],
+          ['email', emailProv7b],
+        ]);
+        const mgr7b = new NotificationManager(mockClient7b, outbox7b, providers7b, { requireMockOrSandboxExternalProviders: true });
+
+        await mgr7b.notifyUser({
+          recipientId: 'agg-pat-7b',
+          patientId: 'agg-pat-7b',
+          doseId: 'dose-agg-7b',
+          type: 'initial_reminder',
+          title: 'Quiet With InApp',
+          message: 'In-app now, email after quiet hours',
+          severity: 'info',
+          channelsOverride: ['in_app', 'email'],
+        });
+
+        const status7bHeld = mockClient7b._store.notifications[0]?.status;
+        const heldEmailLog = mockClient7b._store.notification_delivery_logs.find(l => l.channel === 'email');
+        heldEmailLog.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
+        await outbox7b.processPending(providers7b, 10);
+
+        assert(
+          'Aggregate 7: Quiet-hours-held external channel keeps status "queued" (external-only) or "sent" (with in_app), never "delivered" until released',
+          mockClient7a._store.notifications[0]?.status === 'queued' &&
+            emailProv7a.calls === 0 &&
+            status7bHeld === 'sent' &&
+            emailProv7b.calls === 1 &&
+            mockClient7b._store.notifications[0]?.status === 'delivered'
+        );
+      }
+
+      // 8. Retry of a previously delivered channel while another channel remains pending -> must stay 'sent', never 'delivered'
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-8', email: 'agg8@synthetic.invalid', phone: '+919800000008', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-8', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+          notifications: [
+            {
+              id: 'notif-agg-8',
+              recipient_id: 'agg-pat-8',
+              patient_id: 'agg-pat-8',
+              dose_id: 'dose-agg-8',
+              type: 'initial_reminder',
+              title: 'Retry While Sibling Pending',
+              message: 'Email delivered, SMS pending',
+              severity: 'info',
+              status: 'sent',
+              is_read: false,
+              idempotency_key: 'notif:initial_reminder:agg-pat-8:dose-agg-8',
+            },
+          ],
+          logs: [
+            {
+              id: 'log-agg-8-email',
+              notification_id: 'notif-agg-8',
+              channel: 'email',
+              recipient_address: 'agg8@synthetic.invalid',
+              status: 'delivered',
+              attempts: 1,
+              idempotency_key: 'notif:initial_reminder:agg-pat-8:dose-agg-8:email',
+              provider_response: {
+                outbox_state: 'delivered',
+                idempotency_key: 'notif:initial_reminder:agg-pat-8:dose-agg-8:email',
+                isTestMode: false,
+                isSynthetic: false,
+              },
+            },
+            {
+              id: 'log-agg-8-sms',
+              notification_id: 'notif-agg-8',
+              channel: 'sms',
+              recipient_address: '+919800000008',
+              status: 'pending',
+              attempts: 1,
+              idempotency_key: 'notif:initial_reminder:agg-pat-8:dose-agg-8:sms',
+              provider_response: {
+                outbox_state: 'retry_scheduled',
+                idempotency_key: 'notif:initial_reminder:agg-pat-8:dose-agg-8:sms',
+                attempts: 1,
+                max_attempts: 3,
+                next_retry_at: new Date(Date.now() + 60000).toISOString(),
+              },
+            },
+          ],
+        });
+
+        const emailProv = new ControllableMockEmailProvider();
+        const smsProv = new ControllableMockSmsProvider();
+        const outbox = new NotificationOutbox('agg-8', mockClient, { forbidLiveExternalProviders: true });
+        const mgr = new NotificationManager(
+          mockClient,
+          outbox,
+          new Map<string, NotificationProvider>([['email', emailProv], ['sms', smsProv]]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-8',
+          patientId: 'agg-pat-8',
+          doseId: 'dose-agg-8',
+          type: 'initial_reminder',
+          title: 'Retry While Sibling Pending',
+          message: 'Email delivered, SMS pending',
+          channelsOverride: ['email', 'sms'],
+        });
+
+        const statusAfterFullRetry = mockClient._store.notifications[0]?.status;
+
+        // Also test retrying ONLY email (e.g. outbox or single-channel retry) while SMS row remains pending in DB
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-8',
+          patientId: 'agg-pat-8',
+          doseId: 'dose-agg-8',
+          type: 'initial_reminder',
+          title: 'Retry Only Delivered Channel',
+          message: 'Email only retry',
+          channelsOverride: ['email'],
+        });
+
+        const statusAfterSingleRetry = mockClient._store.notifications[0]?.status;
+
+        assert(
+          'Aggregate 8: Retrying a previously delivered channel while another channel remains pending never promotes status to "delivered"',
+          emailProv.calls === 0 &&
+            smsProv.calls === 0 &&
+            statusAfterFullRetry === 'sent' &&
+            statusAfterSingleRetry === 'sent'
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
     // SEPARATION & FAIL-CLOSED MIGRATION 005 GUARDS
     // -------------------------------------------------------------------------
     console.log('\n--- Distinction Across Reminder Stages & Missing Migration 005 Fail-Closed ---');
