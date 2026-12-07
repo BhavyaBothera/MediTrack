@@ -276,6 +276,7 @@ export class NotificationManager {
     syntheticCapability?: TrustedSyntheticTestCapability;
     recipientAddress?: string;
     severity: 'info' | 'warning' | 'critical';
+    intendedChannels?: string[];
   }): Promise<DeliveryResult> {
     const {
       notificationId,
@@ -286,6 +287,7 @@ export class NotificationManager {
       syntheticCapability,
       recipientAddress,
       severity,
+      intendedChannels,
     } = params;
 
     const maxAttempts = 3;
@@ -294,6 +296,9 @@ export class NotificationManager {
     const inAppInitialFlags: Record<string, any> = isSynthetic
       ? buildTrustedSyntheticOutboxFlags(inAppKey, notificationId, syntheticCapability!)
       : { isSynthetic: false, isTestMode: false };
+    if (intendedChannels && intendedChannels.length > 0) {
+      inAppInitialFlags.intended_channels = intendedChannels;
+    }
 
     const { data: claimData, error: claimErr } = await this.client.rpc(
       'claim_or_create_in_app_delivery',
@@ -599,7 +604,15 @@ export class NotificationManager {
     // while sibling channels remain pending or in progress.
     for (const channel of targetChannels) {
       const provider = this.providers.get(channel);
-      if (!provider) continue;
+      if (!provider) {
+        results.push({
+          channel: channel as any,
+          success: false,
+          isTestMode: isSynthetic,
+          error: `No provider registered for intended channel "${channel}"`,
+        });
+        continue;
+      }
 
       if (isSynthetic && isLiveExternalProvider(provider)) {
         throw new Error(
@@ -642,6 +655,7 @@ export class NotificationManager {
           syntheticCapability,
           recipientAddress,
           severity,
+          intendedChannels: targetChannels,
         });
         results.push(inAppRes);
         continue;
@@ -658,6 +672,7 @@ export class NotificationManager {
         severity,
         recipientAddress,
         idempotencyKey,
+        intendedChannels: targetChannels,
       };
 
       // External Channels: Check Quiet Hours
@@ -775,7 +790,10 @@ export class NotificationManager {
 
     // Reconcile once after initial in-app + enqueue phase (reflects 'queued' or partial 'sent' before external sends)
     if (pendingExternalExecutions.length > 0) {
-      await reconcileNotificationAggregateStatus(this.client, notificationId, results);
+      await reconcileNotificationAggregateStatus(this.client, notificationId, {
+        dispatchResults: results,
+        intendedChannels: targetChannels,
+      });
     }
 
     // 5b. Atomically claim and execute ready queued external jobs
@@ -802,7 +820,9 @@ export class NotificationManager {
           continue;
         }
 
-        const execResult = await this.outbox.executeJob(claimedJob, item.provider, preferences?.push_subscription);
+        const execResult = await this.outbox.executeJob(claimedJob, item.provider, preferences?.push_subscription, {
+          intendedChannels: targetChannels,
+        });
         results.push(execResult);
       } catch (sendErr: any) {
         console.error(`[NotificationManager] Error executing outbox for ${item.channel}:`, sendErr.message);
@@ -819,7 +839,10 @@ export class NotificationManager {
     // Reconcile overall notification aggregate status from persisted per-channel delivery logs
     // and immediate dispatch outcomes without marking partial/in-progress/held deliveries as 'delivered'
     // or overwriting terminal 'read' status.
-    await reconcileNotificationAggregateStatus(this.client, notificationId, results);
+    await reconcileNotificationAggregateStatus(this.client, notificationId, {
+      dispatchResults: results,
+      intendedChannels: targetChannels,
+    });
 
     return { notificationId, results };
   }

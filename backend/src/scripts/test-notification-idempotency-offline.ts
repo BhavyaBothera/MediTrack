@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 import { NotificationManager } from '../notifications/notificationManager';
 import { NotificationOutbox } from '../notifications/notificationOutbox';
 import { InAppProvider } from '../notifications/inAppProvider';
+import { computeAggregateNotificationStatus } from '../notifications/aggregateStatus';
+import { NotificationController } from '../controllers/notificationController';
 import { MedicationScheduler } from '../schedulers/medicationScheduler';
 import { ScheduleService } from '../services/scheduleService';
 import { NotificationProvider, NotificationPayload, DeliveryResult } from '../notifications/provider.interface';
@@ -682,10 +684,12 @@ async function runOfflineNotificationIdempotencySuite() {
       const logAfter2 = mockClient._store.notification_delivery_logs[0];
 
       assert(
-        'Scenario F1: Failed in_app enforces retry backoff, never duplicates row, and recovers same notification/log on retry',
+        'Scenario F1: Failed in_app enforces retry backoff, stays "queued" while retry remains, never duplicates row, and recovers to "sent" on retry',
         res1.notificationId === resBackoff.notificationId &&
           res1.notificationId === res2.notificationId &&
-          notifAfter1.status === 'failed' &&
+          logAfter1?.status === 'pending' &&
+          logAfter1?.provider_response?.outbox_state === 'retry_scheduled' &&
+          notifAfter1.status === 'queued' &&
           callsAfterBackoff === 1 &&
           inAppProv.calls === 2 &&
           mockClient._store.notifications.length === 1 &&
@@ -724,12 +728,14 @@ async function runOfflineNotificationIdempotencySuite() {
       }
       const res4 = await mgrDL.notifyUser(paramsDL);
       const finalDlLog = clientDL._store.notification_delivery_logs[0];
+      const finalDlNotif = clientDL._store.notifications[0];
 
       assert(
-        'Scenario F2: In-app stops at maxAttempts=3 (dead_letter) and refuses further retries',
+        'Scenario F2: In-app stops at maxAttempts=3 (dead_letter), marks parent notification "failed", and refuses further retries',
         inAppDL.calls === 3 &&
           finalDlLog?.status === 'failed' &&
           finalDlLog?.provider_response?.outbox_state === 'dead_letter' &&
+          finalDlNotif?.status === 'failed' &&
           res4.results[0]?.success === false &&
           Boolean(res4.results[0]?.providerResponse?.dead_letter)
       );
@@ -820,13 +826,14 @@ async function runOfflineNotificationIdempotencySuite() {
         const finalNotif = mockClient._store.notifications[0];
 
         assert(
-          'Aggregate 1: Email delivered while SMS is in progress holds status at "sent" (never falsely "delivered"), then promotes to "delivered" on completion',
+          'Aggregate 1: Email delivered while SMS is processing holds status at "sent" (never falsely "delivered"), then promotes to "delivered" on completion',
           midEmailLog.status === 'delivered' &&
             midSmsLog.status === 'pending' &&
+            midSmsLog.provider_response?.outbox_state === 'processing' &&
             midNotif.status === 'sent' &&
             midNotif.status !== 'delivered' &&
             finalNotif.status === 'delivered',
-          JSON.stringify({ midStatus: midNotif.status, midEmail: midEmailLog.status, midSms: midSmsLog.status, finalStatus: finalNotif.status })
+          JSON.stringify({ midStatus: midNotif.status, midEmail: midEmailLog.status, midSms: midSmsLog.status, midSmsState: midSmsLog.provider_response?.outbox_state, finalStatus: finalNotif.status })
         );
       }
 
@@ -1262,6 +1269,284 @@ async function runOfflineNotificationIdempotencySuite() {
             smsProv.calls === 0 &&
             statusAfterFullRetry === 'sent' &&
             statusAfterSingleRetry === 'sent'
+        );
+      }
+
+      // 9. Email delivered, SMS retry_scheduled -> stays 'sent' until SMS retry succeeds
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-9', email: 'agg9@synthetic.invalid', phone: '+919800000009', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-9', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+        });
+        const emailProv = new ControllableMockEmailProvider();
+        const smsProv = new ControllableMockSmsProvider();
+        smsProv.shouldFail = true;
+
+        const outbox = new NotificationOutbox('agg-9', mockClient, { forbidLiveExternalProviders: true });
+        const providers = new Map<string, NotificationProvider>([['email', emailProv], ['sms', smsProv]]);
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+
+        await mgr.notifyUser({
+          recipientId: 'agg-pat-9',
+          patientId: 'agg-pat-9',
+          doseId: 'dose-agg-9',
+          type: 'initial_reminder',
+          title: 'Email OK SMS Retry',
+          message: 'Retry scheduled check',
+          channelsOverride: ['email', 'sms'],
+        });
+
+        const statusDuringRetry = mockClient._store.notifications[0]?.status;
+        const smsLogRetry = mockClient._store.notification_delivery_logs.find(l => l.channel === 'sms');
+
+        smsProv.shouldFail = false;
+        smsLogRetry.provider_response.next_retry_at = new Date(Date.now() - 1000).toISOString();
+        await outbox.processPending(providers, 10);
+
+        assert(
+          'Aggregate 9: Email delivered + SMS retry_scheduled stays "sent" (not "delivered"), then promotes to "delivered" when retry succeeds',
+          statusDuringRetry === 'sent' &&
+            smsLogRetry?.status === 'pending' &&
+            mockClient._store.notifications[0]?.status === 'delivered'
+        );
+      }
+
+      // 10. In-app delivered + synthetic simulated_test_mode external channel stays 'sent' (only live external yields 'delivered')
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-10', email: 'agg10@synthetic.invalid', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-10', in_app_enabled: true, email_enabled: true }],
+        });
+        const outbox = new NotificationOutbox('agg-10', mockClient, { forbidLiveExternalProviders: true });
+        const providers = new Map<string, NotificationProvider>([
+          ['in_app', new ControllableMockInAppProvider(mockClient)],
+          ['email', new ControllableMockEmailProvider()],
+        ]);
+        const mgr = new NotificationManager(mockClient, outbox, providers, { requireMockOrSandboxExternalProviders: true });
+
+        await mgr.notifySyntheticTest(
+          {
+            recipientId: 'agg-pat-10',
+            patientId: 'agg-pat-10',
+            doseId: 'dose-agg-10',
+            type: 'initial_reminder',
+            title: 'Synthetic Simulation',
+            message: 'Simulated external does not mark delivered',
+            channelsOverride: ['in_app', 'email'],
+          },
+          testCap
+        );
+
+        const emailLog = mockClient._store.notification_delivery_logs.find(l => l.channel === 'email');
+        assert(
+          'Aggregate 10: In-app delivered + synthetic simulated_test_mode email completes as "sent" (never falsely "delivered")',
+          emailLog?.status === 'simulated_test_mode' &&
+            mockClient._store.notifications[0]?.status === 'sent'
+        );
+      }
+
+      // 11. Notification marked 'read' DURING an active delivery via NotificationController.markAsRead stays 'read'
+      {
+        const mockClient = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-11', email: 'agg11@synthetic.invalid', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-11', in_app_enabled: false, email_enabled: true }],
+        });
+        const emailProv = new ControllableMockEmailProvider();
+
+        let emailStarted!: () => void;
+        const emailStartedP = new Promise<void>(r => { emailStarted = r; });
+        let releaseEmail!: () => void;
+        const emailGate = new Promise<void>(r => { releaseEmail = r; });
+        emailProv.onBeforeSend = async () => {
+          emailStarted();
+          await emailGate;
+        };
+
+        const outbox = new NotificationOutbox('agg-11', mockClient, { forbidLiveExternalProviders: true });
+        const mgr = new NotificationManager(
+          mockClient,
+          outbox,
+          new Map<string, NotificationProvider>([['email', emailProv]]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+        const controller = new NotificationController(mockClient);
+
+        const dispatchPromise = mgr.notifyUser({
+          recipientId: 'agg-pat-11',
+          patientId: 'agg-pat-11',
+          doseId: 'dose-agg-11',
+          type: 'initial_reminder',
+          title: 'Read Mid-Flight',
+          message: 'Mark read while processing',
+          channelsOverride: ['email'],
+        });
+
+        await emailStartedP;
+        const activeNotifId = mockClient._store.notifications[0].id;
+        await controller.markAsRead(
+          { user: { id: 'agg-pat-11' }, params: { id: activeNotifId } } as any,
+          { status: () => ({ json: () => {} }), json: () => {} } as any
+        );
+        const statusImmediatelyAfterRead = mockClient._store.notifications[0].status;
+
+        releaseEmail();
+        await dispatchPromise;
+
+        assert(
+          'Aggregate 11: Notification marked "read" during active external delivery stays "read" after delivery finishes',
+          statusImmediatelyAfterRead === 'read' &&
+            mockClient._store.notifications[0].is_read === true &&
+            mockClient._store.notifications[0].status === 'read' &&
+            mockClient._store.notification_delivery_logs[0]?.status === 'delivered'
+        );
+      }
+
+      // 12. Missing delivery-log row for an intended channel cannot infer every intended channel completed
+      {
+        // Case 12a: NotificationManager targets ['email', 'sms'] where sms has no registered provider (missing log row)
+        const mockClientA = createMockSupabaseClient({
+          profiles: [{ id: 'agg-pat-12a', email: 'agg12a@synthetic.invalid', phone: '+919800000012', timezone: 'Asia/Kolkata' }],
+          preferences: [{ user_id: 'agg-pat-12a', in_app_enabled: false, email_enabled: true, sms_enabled: true }],
+        });
+        const mgrA = new NotificationManager(
+          mockClientA,
+          new NotificationOutbox('agg-12a', mockClientA, { forbidLiveExternalProviders: true }),
+          new Map<string, NotificationProvider>([['email', new ControllableMockEmailProvider()]]),
+          { requireMockOrSandboxExternalProviders: true }
+        );
+        await mgrA.notifyUser({
+          recipientId: 'agg-pat-12a',
+          patientId: 'agg-pat-12a',
+          doseId: 'dose-agg-12a',
+          type: 'initial_reminder',
+          title: 'Missing SMS Row',
+          message: 'Intended email+sms, sms missing',
+          channelsOverride: ['email', 'sms'],
+        });
+
+        // Case 12b: Pure/outbox reconciliation when persisted log carries intended_channels=['email','sms'] and sms row is absent
+        const mockClientB = createMockSupabaseClient({
+          notifications: [
+            {
+              id: 'notif-missing-log-b',
+              recipient_id: 'agg-pat-12b',
+              patient_id: 'agg-pat-12b',
+              status: 'queued',
+              is_read: false,
+            },
+          ],
+          logs: [
+            {
+              id: 'log-missing-b-email',
+              notification_id: 'notif-missing-log-b',
+              channel: 'email',
+              recipient_address: 'agg12b@synthetic.invalid',
+              status: 'pending',
+              attempts: 0,
+              idempotency_key: 'k-missing-log-b-email',
+              provider_response: {
+                outbox_state: 'queued',
+                idempotency_key: 'k-missing-log-b-email',
+                attempts: 0,
+                max_attempts: 3,
+                next_retry_at: new Date(Date.now() - 1000).toISOString(),
+                intended_channels: ['email', 'sms'],
+              },
+            },
+          ],
+        });
+        const outboxB = new NotificationOutbox('agg-12b', mockClientB, { forbidLiveExternalProviders: true });
+        await outboxB.processPending(new Map<string, NotificationProvider>([['email', new ControllableMockEmailProvider()]]), 10);
+
+        const pureMissingOnly = computeAggregateNotificationStatus({
+          currentStatus: 'queued',
+          deliveryLogs: [],
+          intendedChannels: ['email', 'sms'],
+        });
+
+        assert(
+          'Aggregate 12: Missing delivery-log row for an intended channel keeps status at "sent"/"queued" (never falsely "delivered")',
+          mockClientA._store.notifications[0]?.status === 'sent' &&
+            mockClientA._store.notification_delivery_logs.length === 1 &&
+            mockClientB._store.notifications[0]?.status === 'sent' &&
+            pureMissingOnly === 'queued'
+        );
+      }
+
+      // 13. API external_delivery_status agrees with documented semantics across partial, failed, pending, simulated, and missing-log states
+      {
+        const mockClient = createMockSupabaseClient({
+          notifications: [
+            { id: 'api-n-1', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:10:00Z' },
+            { id: 'api-n-2', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:09:00Z' },
+            { id: 'api-n-3', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:08:00Z' },
+            { id: 'api-n-4', recipient_id: 'api-user', status: 'delivered', created_at: '2026-12-07T10:07:00Z' },
+            { id: 'api-n-5', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:06:00Z' },
+            { id: 'api-n-6', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:05:00Z' },
+            { id: 'api-n-7', recipient_id: 'api-user', status: 'queued', created_at: '2026-12-07T10:04:00Z' },
+            { id: 'api-n-8', recipient_id: 'api-user', status: 'failed', created_at: '2026-12-07T10:03:00Z' },
+            { id: 'api-n-9', recipient_id: 'api-user', status: 'queued', created_at: '2026-12-07T10:02:00Z' },
+            { id: 'api-n-10', recipient_id: 'api-user', status: 'sent', created_at: '2026-12-07T10:01:00Z' },
+          ],
+          logs: [
+            // 1: Email delivered, SMS processing -> 'sent'
+            { id: 'l1-e', notification_id: 'api-n-1', channel: 'email', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false } },
+            { id: 'l1-s', notification_id: 'api-n-1', channel: 'sms', status: 'pending', provider_response: { outbox_state: 'processing' } },
+            // 2: Email delivered, SMS retry_scheduled -> 'sent'
+            { id: 'l2-e', notification_id: 'api-n-2', channel: 'email', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false } },
+            { id: 'l2-s', notification_id: 'api-n-2', channel: 'sms', status: 'pending', provider_response: { outbox_state: 'retry_scheduled' } },
+            // 3: Email delivered, SMS dead_letter -> 'sent'
+            { id: 'l3-e', notification_id: 'api-n-3', channel: 'email', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false } },
+            { id: 'l3-s', notification_id: 'api-n-3', channel: 'sms', status: 'failed', provider_response: { outbox_state: 'dead_letter' } },
+            // 4: Email & SMS both delivered live -> 'delivered'
+            { id: 'l4-e', notification_id: 'api-n-4', channel: 'email', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false } },
+            { id: 'l4-s', notification_id: 'api-n-4', channel: 'sms', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false } },
+            // 5: Email & SMS both simulated_test_mode -> 'simulated_test_mode'
+            { id: 'l5-e', notification_id: 'api-n-5', channel: 'email', status: 'simulated_test_mode', provider_response: { outbox_state: 'delivered', isTestMode: true } },
+            { id: 'l5-s', notification_id: 'api-n-5', channel: 'sms', status: 'simulated_test_mode', provider_response: { outbox_state: 'delivered', isTestMode: true } },
+            // 6: Email simulated_test_mode + SMS pending -> 'sent' (not complete simulated_test_mode)
+            { id: 'l6-e', notification_id: 'api-n-6', channel: 'email', status: 'simulated_test_mode', provider_response: { outbox_state: 'delivered', isTestMode: true } },
+            { id: 'l6-s', notification_id: 'api-n-6', channel: 'sms', status: 'pending', provider_response: { outbox_state: 'queued' } },
+            // 7: Email dead_letter + SMS retry_scheduled -> 'pending' (not failed yet while retry remains)
+            { id: 'l7-e', notification_id: 'api-n-7', channel: 'email', status: 'failed', provider_response: { outbox_state: 'dead_letter' } },
+            { id: 'l7-s', notification_id: 'api-n-7', channel: 'sms', status: 'pending', provider_response: { outbox_state: 'retry_scheduled' } },
+            // 8: Email & SMS both dead_letter -> 'failed'
+            { id: 'l8-e', notification_id: 'api-n-8', channel: 'email', status: 'failed', provider_response: { outbox_state: 'dead_letter' } },
+            { id: 'l8-s', notification_id: 'api-n-8', channel: 'sms', status: 'failed', provider_response: { outbox_state: 'dead_letter' } },
+            // 9: Quiet-hours-held email -> 'pending'
+            { id: 'l9-e', notification_id: 'api-n-9', channel: 'email', status: 'pending', provider_response: { outbox_state: 'queued', hold_reason: 'quiet_hours' } },
+            // 10: Email delivered with missing SMS log row in intended_channels -> 'sent'
+            { id: 'l10-e', notification_id: 'api-n-10', channel: 'email', status: 'delivered', provider_response: { outbox_state: 'delivered', isTestMode: false, intended_channels: ['email', 'sms'] } },
+          ],
+        });
+
+        const controller = new NotificationController(mockClient);
+        let apiPayload: any = null;
+        await controller.getNotifications(
+          { user: { id: 'api-user' } } as any,
+          {
+            status: () => ({ json: (body: any) => { apiPayload = body; } }),
+            json: (body: any) => { apiPayload = body; },
+          } as any
+        );
+
+        const byId = new Map<string, any>((apiPayload?.notifications || []).map((n: any) => [n.id, n]));
+        assert(
+          'Aggregate 13: API external_delivery_status strictly agrees with aggregate delivery semantics across all 10 cases',
+          apiPayload?.success === true &&
+            byId.get('api-n-1')?.external_delivery_status === 'sent' &&
+            byId.get('api-n-2')?.external_delivery_status === 'sent' &&
+            byId.get('api-n-3')?.external_delivery_status === 'sent' &&
+            byId.get('api-n-4')?.external_delivery_status === 'delivered' &&
+            byId.get('api-n-4')?.is_simulated === false &&
+            byId.get('api-n-5')?.external_delivery_status === 'simulated_test_mode' &&
+            byId.get('api-n-5')?.is_simulated === true &&
+            byId.get('api-n-6')?.external_delivery_status === 'sent' &&
+            byId.get('api-n-7')?.external_delivery_status === 'pending' &&
+            byId.get('api-n-8')?.external_delivery_status === 'failed' &&
+            byId.get('api-n-9')?.external_delivery_status === 'pending' &&
+            byId.get('api-n-10')?.external_delivery_status === 'sent',
+          JSON.stringify(Array.from(byId.entries()).map(([id, n]) => ({ id, ext: n.external_delivery_status, sim: n.is_simulated })))
         );
       }
     }

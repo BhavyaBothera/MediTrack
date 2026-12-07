@@ -32,6 +32,7 @@ export interface OutboxMetadata {
   last_recovery_worker?: string;
   last_error?: string;
   hold_reason?: string | null;
+  intended_channels?: string[];
   provider_response?: any;
   isSynthetic?: boolean;
   isTestMode?: boolean;
@@ -55,6 +56,7 @@ export interface EnqueueOutboxParams {
   maxAttempts?: number;
   holdUntil?: Date | null;
   holdReason?: string | null;
+  intendedChannels?: string[];
 }
 
 export interface NotificationOutboxOptions {
@@ -244,6 +246,9 @@ export class NotificationOutbox {
       max_attempts: maxAttempts,
       next_retry_at: nextRetryAt,
       hold_reason: params.holdReason || null,
+      ...(params.intendedChannels && params.intendedChannels.length > 0
+        ? { intended_channels: params.intendedChannels }
+        : {}),
       ...trustedSyntheticFlags,
     };
 
@@ -648,7 +653,8 @@ export class NotificationOutbox {
   async executeJob(
     job: any,
     provider: NotificationProvider,
-    pushSubscription?: any
+    pushSubscription?: any,
+    options?: { intendedChannels?: string[] }
   ): Promise<DeliveryResult> {
     this.assertSafeProviderForOutbox(provider);
 
@@ -712,7 +718,9 @@ export class NotificationOutbox {
         };
       }
 
-      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id, {
+        intendedChannels: options?.intendedChannels,
+      });
 
       return {
         channel: job.channel,
@@ -738,7 +746,8 @@ export class NotificationOutbox {
         meta,
         attempts,
         maxAttempts,
-        `Provider ${job.channel} is not configured`
+        `Provider ${job.channel} is not configured`,
+        options?.intendedChannels
       );
     }
 
@@ -812,7 +821,9 @@ export class NotificationOutbox {
         // Reconcile parent notification status across all intended/persisted channels:
         // only promotes to 'delivered' when every channel completed without pending/failed siblings
         // and at least one live external channel delivered, while never overwriting 'read'.
-        await reconcileNotificationAggregateStatus(this.client, job.notification_id);
+        await reconcileNotificationAggregateStatus(this.client, job.notification_id, {
+          intendedChannels: options?.intendedChannels,
+        });
 
         return {
           ...result,
@@ -820,11 +831,18 @@ export class NotificationOutbox {
         };
       } else {
         // Provider reported logical failure
-        return await this.handleJobFailure(job, meta, attempts, maxAttempts, result.error || 'Provider returned unsuccessful');
+        return await this.handleJobFailure(
+          job,
+          meta,
+          attempts,
+          maxAttempts,
+          result.error || 'Provider returned unsuccessful',
+          options?.intendedChannels
+        );
       }
     } catch (err: any) {
       // Unhandled provider exception (network timeout, socket reset, rate limit)
-      return await this.handleJobFailure(job, meta, attempts, maxAttempts, err.message);
+      return await this.handleJobFailure(job, meta, attempts, maxAttempts, err.message, options?.intendedChannels);
     }
   }
 
@@ -833,7 +851,8 @@ export class NotificationOutbox {
     meta: OutboxMetadata,
     attempts: number,
     maxAttempts: number,
-    errorMessage: string
+    errorMessage: string,
+    intendedChannels?: string[]
   ): Promise<DeliveryResult> {
     const claimToken = meta.claim_token;
     const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, job.notification_id);
@@ -883,7 +902,9 @@ export class NotificationOutbox {
         };
       }
 
-      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id, {
+        intendedChannels,
+      });
 
       console.warn(
         `[NotificationOutbox] Job ${job.id} failed attempt ${attempts}/${maxAttempts}: ${errorMessage}. ` +
@@ -936,7 +957,9 @@ export class NotificationOutbox {
         };
       }
 
-      await reconcileNotificationAggregateStatus(this.client, job.notification_id);
+      await reconcileNotificationAggregateStatus(this.client, job.notification_id, {
+        intendedChannels,
+      });
 
       console.error(
         `[NotificationOutbox] 🚨 Job ${job.id} transitioned to DEAD_LETTER after ${attempts} failed attempts: ${errorMessage}`

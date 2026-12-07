@@ -6,6 +6,7 @@ import {
   assertNoSyntheticControlFields,
   UntrustedSyntheticControlError,
 } from '../notifications/syntheticTestBoundary';
+import { computeExternalDeliveryStatus } from '../notifications/aggregateStatus';
 
 const ALLOWED_TRIGGER_TYPES = new Set<PublicNotifyUserParams['type']>([
   'initial_reminder',
@@ -20,9 +21,15 @@ const ALLOWED_TRIGGER_TYPES = new Set<PublicNotifyUserParams['type']>([
 const ALLOWED_CHANNELS = new Set(['in_app', 'email', 'whatsapp', 'sms', 'push']);
 
 export class NotificationController {
+  private client: any;
+
+  constructor(customClient?: any) {
+    this.client = customClient || supabaseAdmin;
+  }
+
   async getNotifications(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { data, error } = await supabaseAdmin
+      const { data, error } = await this.client
         .from('notifications')
         .select(`
           *,
@@ -38,21 +45,22 @@ export class NotificationController {
       const notifications = (data || []).map((n: any) => {
         const logs = (n.delivery_logs || []).map((log: any) => ({
           ...log,
-          is_simulated: log.status === 'simulated_test_mode' || Boolean(log.provider_response?.isTestMode),
+          is_simulated:
+            log.status === 'simulated_test_mode' ||
+            Boolean(log.provider_response?.isTestMode || log.provider_response?.isSynthetic),
         }));
 
-        const hasLiveExternal = logs.some((l: any) => l.channel !== 'in_app' && l.status === 'delivered' && !l.is_simulated);
-        const hasSimulatedExternal = logs.some((l: any) => l.is_simulated);
+        const hasLiveExternal = logs.some(
+          (l: any) => l.channel !== 'in_app' && l.status === 'delivered' && !l.is_simulated
+        );
+        const hasSimulated = logs.some((l: any) => l.is_simulated);
+        const externalDeliveryStatus = computeExternalDeliveryStatus(logs);
 
         return {
           ...n,
           delivery_logs: logs,
-          is_simulated: hasSimulatedExternal && !hasLiveExternal,
-          external_delivery_status: hasLiveExternal
-            ? 'delivered'
-            : (hasSimulatedExternal
-              ? 'simulated_test_mode'
-              : (logs.some((l: any) => l.status === 'failed') ? 'failed' : 'pending')),
+          is_simulated: hasSimulated && !hasLiveExternal,
+          external_delivery_status: externalDeliveryStatus,
         };
       });
 
@@ -65,9 +73,10 @@ export class NotificationController {
   async markAsRead(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const { error } = await supabaseAdmin
+      const { error } = await this.client
         .from('notifications')
         .update({
+          status: 'read',
           is_read: true,
           read_at: new Date().toISOString(),
         })
@@ -83,7 +92,7 @@ export class NotificationController {
 
   async getPreferences(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { data, error } = await supabaseAdmin
+      const { data, error } = await this.client
         .from('notification_preferences')
         .select('*')
         .eq('user_id', req.user!.id)
@@ -112,7 +121,7 @@ export class NotificationController {
 
       const { in_app_enabled, email_enabled, whatsapp_enabled, sms_enabled, push_enabled, quiet_hours_start, quiet_hours_end, push_subscription } = req.body;
 
-      const { data, error } = await supabaseAdmin
+      const { data, error } = await this.client
         .from('notification_preferences')
         .upsert({
           user_id: req.user!.id,
