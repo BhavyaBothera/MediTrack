@@ -16,6 +16,8 @@ import {
   getAppliedMigrationVersions,
   runMigrations,
   inspectMigration005DuplicatePreflightRest,
+  auditRemoteMigrationsPg,
+  runRemoteMigrationAudit,
   AppliedMigration,
   run
 } from './migrate';
@@ -1596,32 +1598,24 @@ async function runMigrationSafetyTests() {
     }
   }
 
-  // SQL Guard 3.8: Verify migration 005 executes a non-mutating duplicate preflight before uq_deliv_logs_notif_channel
+  // SQL Guard 3.8: Verify migration 005 preserves exact historical SHA-256 and runner enforces read-only duplicate preflight
   {
-    const sql005 = fs.readFileSync(path.join(migrationsDir, '005_notification_creation_idempotency.sql'), 'utf-8');
-    const uqNotifEnd = sql005.indexOf('ADD CONSTRAINT uq_notifications_idempotency_key');
-    const preflightStart = uqNotifEnd >= 0 ? sql005.indexOf('DO $$', uqNotifEnd) : -1;
-    const preflightIdx = sql005.indexOf('[MIGRATION 005 PREFLIGHT BLOCKED]');
-    const uniqueIdx = sql005.indexOf('CREATE UNIQUE INDEX IF NOT EXISTS uq_deliv_logs_notif_channel');
-    const preflightSlice =
-      preflightStart >= 0 && uniqueIdx > preflightStart ? sql005.slice(preflightStart, uniqueIdx) : '';
-    const cleanedSlice = removeSqlComments(preflightSlice).replace(/\s+/g, ' ').toUpperCase();
+    const sql005Buf = fs.readFileSync(path.join(migrationsDir, '005_notification_creation_idempotency.sql'));
+    const actual005Sha = crypto.createHash('sha256').update(sql005Buf).digest('hex');
+    const historical005Sha = 'ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0';
+    const migrateSrc = fs.readFileSync(path.resolve(__dirname, './migrate.ts'), 'utf-8');
+    const runnerHasPreflight =
+      migrateSrc.includes("if (version === '005')") &&
+      migrateSrc.includes('assertMigration005PreflightCleanPg(client)');
 
-    if (
-      preflightStart >= 0 &&
-      preflightIdx > preflightStart &&
-      uniqueIdx > preflightIdx &&
-      cleanedSlice.includes('GROUP BY D.NOTIFICATION_ID, D.CHANNEL') &&
-      cleanedSlice.includes('HAVING COUNT(*) > 1') &&
-      cleanedSlice.includes('RAISE EXCEPTION') &&
-      !cleanedSlice.includes('DELETE ') &&
-      !cleanedSlice.includes('UPDATE ')
-    ) {
-      assertPass('SQL Guard 3.8: Migration 005 enforces read-only (notification_id, channel) duplicate preflight before unique index creation');
+    if (actual005Sha === historical005Sha && runnerHasPreflight) {
+      assertPass(
+        `SQL Guard 3.8: Migration 005 preserves historical SHA-256 (${historical005Sha.substring(0, 12)}...) and runner enforces read-only preflight before 005 execution`
+      );
     } else {
       assertFail(
-        'SQL Guard 3.8: Migration 005 duplicate preflight missing or unsafe',
-        JSON.stringify({ preflightStart, preflightIdx, uniqueIdx })
+        'SQL Guard 3.8: Migration 005 historical immutability or runner preflight check failed',
+        JSON.stringify({ actual005Sha, expected: historical005Sha, runnerHasPreflight })
       );
     }
   }
@@ -1895,6 +1889,16 @@ async function runMigrationSafetyTests() {
     const attemptedBeginOr005 = dupPgClient.queries.some(
       q => q.sql.trim().toUpperCase() === 'BEGIN' || q.sql.includes('uq_deliv_logs_notif_channel')
     );
+    const issuedMutatingSql = dupPgClient.queries.some(q => {
+      const upper = q.sql.trim().toUpperCase();
+      return (
+        upper.startsWith('DELETE') ||
+        upper.startsWith('UPDATE') ||
+        upper.startsWith('MERGE') ||
+        upper.startsWith('INSERT') ||
+        upper.startsWith('TRUNCATE')
+      );
+    });
 
     const restMock = createMockSupabaseClient({ logs: logRowsFixture });
     const restDupReport = await inspectMigration005DuplicatePreflightRest(restMock);
@@ -1912,6 +1916,7 @@ async function runMigrationSafetyTests() {
       blockedMsg.includes('notif-dup-a') &&
       blockedMsg.includes('log-dup-1,log-dup-2') &&
       !attemptedBeginOr005 &&
+      !issuedMutatingSql &&
       !restDupReport.clean &&
       restDupReport.duplicateGroupCount === 1 &&
       restDupReport.totalExtraDuplicateRows === 1 &&
@@ -1919,12 +1924,128 @@ async function runMigrationSafetyTests() {
       cleanRestReport.clean
     ) {
       assertPass(
-        'Preflight 4.10: Duplicate (notification_id, channel) check reports affected IDs/counts, halts migration 005 before BEGIN, and never deletes or mutates rows'
+        'Preflight 4.10: Duplicate (notification_id, channel) check reports affected IDs/counts, halts migration 005 before BEGIN, issues 0 mutating queries, and preserves all rows'
       );
     } else {
       assertFail(
         'Preflight 4.10: Duplicate preflight blocker verification failed',
-        JSON.stringify({ blockedMsg, attemptedBeginOr005, restDupReport, remainingLogs: restMock._store.notification_delivery_logs.length, cleanRestReport })
+        JSON.stringify({ blockedMsg, attemptedBeginOr005, issuedMutatingSql, restDupReport, remainingLogs: restMock._store.notification_delivery_logs.length, cleanRestReport })
+      );
+    }
+  }
+
+  // Preflight 4.11: Migration runner refuses differing historical 005 checksum without rewriting schema_migrations,
+  // and read-only direct Postgres audit checks to_regclass/checksums/DDL without mutations or inference.
+  {
+    const historicalMismatchPg = new MockPgClient();
+    for (const v of ['001', '002', '003', '004']) {
+      const f = files.find(name => name.startsWith(v))!;
+      const c = fs.readFileSync(path.join(migrationsDir, f), 'utf-8');
+      historicalMismatchPg.schemaMigrations.set(v, {
+        version: v,
+        name: f,
+        checksum: crypto.createHash('sha256').update(c, 'utf-8').digest('hex'),
+        applied_at: new Date(),
+      });
+    }
+    historicalMismatchPg.schemaMigrations.set('005', {
+      version: '005',
+      name: '005_notification_creation_idempotency.sql',
+      checksum: 'c440192fa34323ddbf45823590150aba7eada2c9ea8b79ec93901e65bfc67ca0',
+      applied_at: new Date(),
+    });
+    let mismatch005Err = '';
+    try {
+      await runMigrations(historicalMismatchPg, migrationsDir);
+    } catch (err: any) {
+      mismatch005Err = err.message || '';
+    }
+    const rewroteChecksum = historicalMismatchPg.queries.some(q => {
+      const upper = q.sql.trim().toUpperCase();
+      return upper.includes('SCHEMA_MIGRATIONS') && (upper.startsWith('UPDATE') || upper.startsWith('DELETE') || upper.startsWith('INSERT'));
+    });
+
+    class MockAuditPgClient {
+      public queries: string[] = [];
+      async query(sql: string) {
+        this.queries.push(sql);
+        if (sql.includes("to_regclass('public.schema_migrations')")) {
+          return { rowCount: 1, rows: [{ table_name: 'public.schema_migrations' }] };
+        }
+        if (sql.includes('information_schema.columns')) {
+          return {
+            rowCount: 4,
+            rows: [
+              { column_name: 'version', data_type: 'character varying' },
+              { column_name: 'name', data_type: 'character varying' },
+              { column_name: 'checksum', data_type: 'character varying' },
+              { column_name: 'applied_at', data_type: 'timestamp with time zone' },
+            ],
+          };
+        }
+        if (sql.includes('FROM public.schema_migrations ORDER BY version ASC')) {
+          return {
+            rowCount: 1,
+            rows: [
+              {
+                version: '005',
+                name: '005_notification_creation_idempotency.sql',
+                checksum: 'ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0',
+                applied_at: '2026-12-07T00:00:00Z',
+              },
+            ],
+          };
+        }
+        if (sql.includes('pg_index')) {
+          return {
+            rowCount: 1,
+            rows: [{ index_name: 'uq_deliv_logs_notif_channel', indisunique: true, index_def: 'CREATE UNIQUE INDEX uq_deliv_logs_notif_channel ON public.notification_delivery_logs USING btree (notification_id, channel)' }],
+          };
+        }
+        if (sql.includes("table_name = 'notification_delivery_logs' AND column_name = 'idempotency_key'")) {
+          return {
+            rowCount: 1,
+            rows: [{ table_name: 'notifications', column_name: 'idempotency_key' }],
+          };
+        }
+        return { rowCount: 0, rows: [] };
+      }
+    }
+
+    const mockAuditPg = new MockAuditPgClient();
+    const auditReport = await auditRemoteMigrationsPg(mockAuditPg, migrationsDir);
+    const auditEntry005 = auditReport.comparisons.find(c => c.version === '005');
+    const auditMutated = mockAuditPg.queries.some(q => /\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(q));
+
+    const prevDbPass = process.env.DB_PASSWORD;
+    const prevDbUrl = process.env.DATABASE_URL;
+    let missingCredsRejected = false;
+    try {
+      delete process.env.DB_PASSWORD;
+      delete process.env.DATABASE_URL;
+      await runRemoteMigrationAudit();
+    } catch (err: any) {
+      missingCredsRejected = String(err.message || '').includes('[CONFIGURATION REQUIRED]');
+    } finally {
+      if (prevDbPass !== undefined) process.env.DB_PASSWORD = prevDbPass;
+      if (prevDbUrl !== undefined) process.env.DATABASE_URL = prevDbUrl;
+    }
+
+    if (
+      mismatch005Err.includes('[MIGRATION CHECKSUM MISMATCH]') &&
+      !rewroteChecksum &&
+      auditReport.schemaMigrationsExists &&
+      auditEntry005?.status === 'MATCH' &&
+      !auditMutated &&
+      missingCredsRejected
+    ) {
+      assertPass(
+        'Preflight 4.11: Runner rejects differing 005 checksum without rewriting schema_migrations, and direct audit reads catalogs/history fail-closed without mutations'
+      );
+    } else {
+      assertFail(
+        'Preflight 4.11: Checksum/audit safeguard check failed',
+        JSON.stringify({ mismatch005Err, rewroteChecksum, auditEntry005, auditMutated, missingCredsRejected })
       );
     }
   }

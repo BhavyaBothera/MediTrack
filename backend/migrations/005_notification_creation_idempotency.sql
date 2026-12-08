@@ -26,64 +26,6 @@ BEGIN
     END IF;
 END $$;
 
--- Read-only duplicate preflight before creating uq_deliv_logs_notif_channel:
--- Inspects existing rows in public.notification_delivery_logs, identifies duplicate
--- (notification_id, channel) groups with affected IDs and counts, never deletes or merges
--- any row, and aborts migration 005 if unresolved duplicates remain.
-DO $$
-DECLARE
-    v_dup_group_count INT := 0;
-    v_dup_extra_rows  INT := 0;
-    v_sample_report   TEXT;
-BEGIN
-    WITH all_dups AS (
-        SELECT
-            d.notification_id,
-            d.channel,
-            COUNT(*)::INT AS row_count,
-            STRING_AGG(d.id::TEXT, ',' ORDER BY d.created_at ASC, d.id ASC) AS row_ids
-        FROM public.notification_delivery_logs d
-        WHERE d.notification_id IS NOT NULL
-          AND d.channel IS NOT NULL
-        GROUP BY d.notification_id, d.channel
-        HAVING COUNT(*) > 1
-    ),
-    sample_dups AS (
-        SELECT *
-        FROM all_dups
-        ORDER BY row_count DESC, notification_id ASC, channel ASC
-        LIMIT 25
-    )
-    SELECT
-        (SELECT COUNT(*)::INT FROM all_dups),
-        (SELECT COALESCE(SUM(row_count - 1), 0)::INT FROM all_dups),
-        (
-            SELECT STRING_AGG(
-                format(
-                    '(notification_id=%s, channel=%s, count=%s, row_ids=[%s])',
-                    s.notification_id,
-                    s.channel,
-                    s.row_count,
-                    s.row_ids
-                ),
-                '; '
-            )
-            FROM sample_dups s
-        )
-    INTO v_dup_group_count, v_dup_extra_rows, v_sample_report;
-
-    IF COALESCE(v_dup_group_count, 0) > 0 THEN
-        RAISE EXCEPTION USING
-            MESSAGE = format(
-                '[MIGRATION 005 PREFLIGHT BLOCKED] Found %s duplicate (notification_id, channel) group(s) totaling %s extra row(s) in public.notification_delivery_logs. Resolve duplicates explicitly without automatic deletion before creating uq_deliv_logs_notif_channel. Affected groups (up to 25): %s',
-                v_dup_group_count,
-                v_dup_extra_rows,
-                COALESCE(v_sample_report, 'none')
-            ),
-            HINT = 'Inspect public.notification_delivery_logs GROUP BY notification_id, channel HAVING COUNT(*) > 1 and remediate explicitly before re-running migration 005.';
-    END IF;
-END $$;
-
 CREATE UNIQUE INDEX IF NOT EXISTS uq_deliv_logs_notif_channel
 ON public.notification_delivery_logs(notification_id, channel);
 

@@ -648,8 +648,302 @@ export async function runReadOnlyPreflight005(): Promise<Migration005PreflightRe
   return report;
 }
 
+export interface RemoteSchemaComparisonEntry {
+  version: string;
+  file: string;
+  localSha256: string;
+  remoteChecksum: string | null;
+  appliedAt: string | null;
+  status: 'MATCH' | 'MISMATCH' | 'MISSING_REMOTE_RECORD' | 'SCHEMA_MIGRATIONS_ABSENT';
+}
+
+export interface RemoteMigrationAuditReport {
+  schemaMigrationsExists: boolean;
+  schemaMigrationsColumns: Array<{ columnName: string; dataType: string }>;
+  comparisons: RemoteSchemaComparisonEntry[];
+  ddlChecks: Array<{ name: string; present: boolean; details: string }>;
+  duplicatePreflight: Migration005PreflightReport;
+}
+
+/**
+ * Pure read-only direct PostgreSQL audit comparing public.schema_migrations,
+ * live DDL objects for migrations 001-005, and duplicate (notification_id, channel) preflight.
+ * Executes zero mutating SQL statements.
+ */
+export async function auditRemoteMigrationsPg(
+  client: { query: (sql: string, params?: any[]) => Promise<any> },
+  migrationsDir: string = path.resolve(__dirname, '../../migrations')
+): Promise<RemoteMigrationAuditReport> {
+  const regRes = await client.query(
+    `SELECT to_regclass('public.schema_migrations')::text AS table_name`
+  );
+  const schemaMigrationsExists = Boolean(regRes?.rows?.[0]?.table_name);
+
+  let schemaMigrationsColumns: Array<{ columnName: string; dataType: string }> = [];
+  const appliedMap = new Map<string, AppliedMigration>();
+
+  if (schemaMigrationsExists) {
+    const colRes = await client.query(`
+      SELECT column_name, data_type
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'schema_migrations'
+      ORDER BY ordinal_position ASC
+    `);
+    schemaMigrationsColumns = (colRes?.rows || []).map((r: any) => ({
+      columnName: String(r.column_name),
+      dataType: String(r.data_type),
+    }));
+
+    const rowsRes = await client.query(
+      'SELECT version, name, checksum, applied_at FROM public.schema_migrations ORDER BY version ASC'
+    );
+    for (const row of rowsRes?.rows || []) {
+      appliedMap.set(String(row.version), {
+        version: String(row.version),
+        name: String(row.name),
+        checksum: String(row.checksum),
+        applied_at: String(row.applied_at),
+      });
+    }
+  }
+
+  const files = fs.existsSync(migrationsDir)
+    ? fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort()
+    : [];
+
+  const comparisons: RemoteSchemaComparisonEntry[] = files.map(file => {
+    const versionMatch = file.match(/^([0-9]+)/);
+    const version = versionMatch ? versionMatch[1] : file;
+    const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+    const localSha256 = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
+
+    if (!schemaMigrationsExists) {
+      return {
+        version,
+        file,
+        localSha256,
+        remoteChecksum: null,
+        appliedAt: null,
+        status: 'SCHEMA_MIGRATIONS_ABSENT',
+      };
+    }
+
+    const remote = appliedMap.get(version);
+    if (!remote) {
+      return {
+        version,
+        file,
+        localSha256,
+        remoteChecksum: null,
+        appliedAt: null,
+        status: 'MISSING_REMOTE_RECORD',
+      };
+    }
+
+    const status =
+      remote.checksum.trim().toLowerCase() === localSha256.toLowerCase() ? 'MATCH' : 'MISMATCH';
+    return {
+      version,
+      file,
+      localSha256,
+      remoteChecksum: remote.checksum,
+      appliedAt: remote.applied_at,
+      status,
+    };
+  });
+
+  const ddlChecks: Array<{ name: string; present: boolean; details: string }> = [];
+
+  const tblRes = await client.query(`
+    SELECT c.relname AS table_name
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relkind IN ('r', 'p')
+      AND c.relname IN (
+        'profiles', 'medicines', 'medication_schedules', 'scheduled_doses',
+        'notifications', 'notification_preferences', 'notification_delivery_logs',
+        'overdue_alert_dispatches'
+      )
+  `);
+  const tblSet = new Set<string>((tblRes?.rows || []).map((r: any) => String(r.table_name)));
+  for (const [label, tbl] of [
+    ['001 table scheduled_doses', 'scheduled_doses'],
+    ['001 table notifications', 'notifications'],
+    ['001 table notification_delivery_logs', 'notification_delivery_logs'],
+    ['003 table overdue_alert_dispatches', 'overdue_alert_dispatches'],
+  ]) {
+    ddlChecks.push({
+      name: label,
+      present: tblSet.has(tbl),
+      details: tblSet.has(tbl) ? 'table present' : 'missing',
+    });
+  }
+
+  const colResDdl = await client.query(`
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND (
+        (table_name = 'notification_delivery_logs' AND column_name = 'idempotency_key')
+        OR (table_name = 'notifications' AND column_name = 'idempotency_key')
+        OR (table_name = 'scheduled_doses' AND column_name IN (
+          'overdue_alert_state', 'patient_overdue_alert_sent',
+          'overdue_processing_started_at', 'overdue_worker_id',
+          'overdue_claim_token', 'overdue_last_error'
+        ))
+      )
+  `);
+  const colSetDdl = new Set<string>((colResDdl?.rows || []).map((r: any) => `${r.table_name}.${r.column_name}`));
+  for (const colKey of [
+    'notification_delivery_logs.idempotency_key',
+    'notifications.idempotency_key',
+    'scheduled_doses.overdue_alert_state',
+    'scheduled_doses.patient_overdue_alert_sent',
+    'scheduled_doses.overdue_processing_started_at',
+    'scheduled_doses.overdue_worker_id',
+    'scheduled_doses.overdue_claim_token',
+    'scheduled_doses.overdue_last_error',
+  ]) {
+    ddlChecks.push({
+      name: `column ${colKey}`,
+      present: colSetDdl.has(colKey),
+      details: colSetDdl.has(colKey) ? 'column present' : 'missing',
+    });
+  }
+
+  const idxRes = await client.query(`
+    SELECT
+      c.relname AS index_name,
+      i.indisunique,
+      pg_get_indexdef(c.oid) AS index_def
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_index i ON i.indexrelid = c.oid
+    WHERE n.nspname = 'public'
+      AND c.relname IN ('idx_deliv_logs_idempotency', 'uq_deliv_logs_notif_channel')
+  `);
+  const idxMap = new Map<string, any>((idxRes?.rows || []).map((r: any) => [String(r.index_name), r]));
+  ddlChecks.push({
+    name: '002 idx_deliv_logs_idempotency',
+    present: Boolean(idxMap.get('idx_deliv_logs_idempotency')?.indisunique),
+    details: String(idxMap.get('idx_deliv_logs_idempotency')?.index_def || 'missing'),
+  });
+  ddlChecks.push({
+    name: '005 uq_deliv_logs_notif_channel',
+    present: Boolean(idxMap.get('uq_deliv_logs_notif_channel')?.indisunique),
+    details: String(idxMap.get('uq_deliv_logs_notif_channel')?.index_def || 'missing'),
+  });
+
+  const conRes = await client.query(`
+    SELECT c.conname, c.contype
+    FROM pg_constraint c
+    JOIN pg_namespace n ON n.oid = c.connamespace
+    WHERE n.nspname = 'public'
+      AND c.conname IN ('uq_overdue_dose_recipient_role', 'uq_notifications_idempotency_key')
+  `);
+  const conSet = new Set<string>((conRes?.rows || []).map((r: any) => String(r.conname)));
+  ddlChecks.push({
+    name: '003 uq_overdue_dose_recipient_role',
+    present: conSet.has('uq_overdue_dose_recipient_role'),
+    details: conSet.has('uq_overdue_dose_recipient_role') ? 'unique constraint present' : 'missing',
+  });
+  ddlChecks.push({
+    name: '005 uq_notifications_idempotency_key',
+    present: conSet.has('uq_notifications_idempotency_key'),
+    details: conSet.has('uq_notifications_idempotency_key') ? 'unique constraint present' : 'missing',
+  });
+
+  const fnRes = await client.query(`
+    SELECT p.proname, p.prosecdef, p.proconfig
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN (
+        'fenced_update_overdue_dispatch',
+        'create_or_get_idempotent_notification',
+        'claim_or_create_in_app_delivery'
+      )
+  `);
+  const fnMap = new Map<string, any>((fnRes?.rows || []).map((r: any) => [String(r.proname), r]));
+  for (const [label, fnName] of [
+    ['004 fenced_update_overdue_dispatch', 'fenced_update_overdue_dispatch'],
+    ['005 create_or_get_idempotent_notification', 'create_or_get_idempotent_notification'],
+    ['005 claim_or_create_in_app_delivery', 'claim_or_create_in_app_delivery'],
+  ]) {
+    const fnRow = fnMap.get(fnName);
+    const hasSearchPath = Array.isArray(fnRow?.proconfig) && fnRow.proconfig.some((c: string) => c.startsWith('search_path='));
+    ddlChecks.push({
+      name: label,
+      present: Boolean(fnRow && fnRow.prosecdef === true && hasSearchPath),
+      details: fnRow
+        ? `prosecdef=${fnRow.prosecdef}, proconfig=${JSON.stringify(fnRow.proconfig || [])}`
+        : 'missing',
+    });
+  }
+
+  const duplicatePreflight = await inspectMigration005DuplicatePreflightPg(client);
+
+  return {
+    schemaMigrationsExists,
+    schemaMigrationsColumns,
+    comparisons,
+    ddlChecks,
+    duplicatePreflight,
+  };
+}
+
+/**
+ * CLI entry point (`--audit-remote`) for Task 2 direct read-only PostgreSQL migration inspection.
+ * Fails closed with `[BLOCKED]` when direct database credentials (`DB_PASSWORD` / `DATABASE_URL`) are unavailable.
+ */
+export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditReport> {
+  assertSafeExecutionEnvironment('Read-Only Direct PostgreSQL Migration Audit');
+
+  console.log('--- MediTrack Direct PostgreSQL Read-Only Migration Audit ---');
+  let config: ValidatedDatabaseConfig;
+  try {
+    config = deriveAndValidateDatabaseTarget();
+  } catch (err: any) {
+    if (err.message && err.message.includes('[CONFIGURATION REQUIRED]')) {
+      console.error(`⚠️  [BLOCKED] Direct PostgreSQL migration audit requires DB_PASSWORD or DATABASE_URL: ${err.message}`);
+    }
+    throw err;
+  }
+
+  console.log(`Target (read-only): ${config.sanitizedTarget}`);
+  const client = new Client({
+    host: config.host,
+    port: config.port,
+    user: config.user,
+    password: config.password,
+    database: config.database,
+    ssl: config.ssl,
+  });
+
+  try {
+    await client.connect();
+    const report = await auditRemoteMigrationsPg(client);
+    console.log(`public.schema_migrations exists (to_regclass): ${report.schemaMigrationsExists}`);
+    if (report.schemaMigrationsExists) {
+      console.log('schema_migrations columns:', JSON.stringify(report.schemaMigrationsColumns));
+    }
+    console.log('Migration checksum comparisons:', JSON.stringify(report.comparisons, null, 2));
+    console.log('DDL checks:', JSON.stringify(report.ddlChecks, null, 2));
+    console.log('005 duplicate preflight:', JSON.stringify(report.duplicatePreflight, null, 2));
+    return report;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 if (require.main === module) {
-  const runner = process.argv.includes('--preflight-005') ? runReadOnlyPreflight005 : run;
+  const runner = process.argv.includes('--audit-remote')
+    ? runRemoteMigrationAudit
+    : process.argv.includes('--preflight-005')
+    ? runReadOnlyPreflight005
+    : run;
   runner().catch((err) => {
     console.error('Migration aborted:', sanitizeErrorMessage(err.message || String(err)));
     process.exit(1);
