@@ -1,8 +1,8 @@
-import path from 'path';
 import crypto from 'crypto';
-import dotenv from 'dotenv';
 import { Client } from 'pg';
 import { supabaseAdmin } from '../config/supabase';
+import { loadBackendEnv } from '../config/loadEnv';
+import { createPostgresClient } from '../config/database';
 import { NotificationManager } from '../notifications/notificationManager';
 import { NotificationOutbox } from '../notifications/notificationOutbox';
 import { InAppProvider } from '../notifications/inAppProvider';
@@ -17,7 +17,8 @@ import {
 import { assertSafeExecutionEnvironment } from '../utils/environmentGuard';
 import { deriveAndValidateDatabaseTarget } from './migrate';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+// Same canonical backend/.env loader and PostgreSQL resolver as the migration audit.
+loadBackendEnv();
 
 interface PostgresLockEvidence {
   waitEventType: string;
@@ -337,17 +338,9 @@ async function runLiveNotificationIdempotencySuite() {
     }
 
     if (dbConfig) {
-      const clientOpts = {
-        host: dbConfig.host,
-        port: dbConfig.port,
-        user: dbConfig.user,
-        password: dbConfig.password,
-        database: dbConfig.database,
-        ssl: dbConfig.ssl,
-      };
-      const connA = new Client(clientOpts);
-      const connB = new Client(clientOpts);
-      const connMon = new Client(clientOpts);
+      const connA = createPostgresClient(dbConfig);
+      const connB = createPostgresClient(dbConfig);
+      const connMon = createPostgresClient(dbConfig);
 
       try {
         await Promise.all([connA.connect(), connB.connect(), connMon.connect()]);

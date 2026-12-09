@@ -16,6 +16,10 @@ out/
 !.env.example
 !*.env.example
 
+# Local database CA certificates (never commit connection certificates)
+backend/certs/
+*.crt
+
 # Runtime logs & debug
 *.log
 npm-debug.log*

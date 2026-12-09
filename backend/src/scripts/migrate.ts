@@ -1,32 +1,29 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { Client } from 'pg';
-import dotenv from 'dotenv';
 import { assertSafeExecutionEnvironment, extractProjectRef } from '../utils/environmentGuard';
+import { loadBackendEnv } from '../config/loadEnv';
+import {
+  resolveDatabaseConfig,
+  createPostgresClient,
+  DatabaseTargetOptions,
+  ValidatedDatabaseConfig,
+} from '../config/database';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+// Canonical backend/.env loading (cwd-independent, shared by every direct-Postgres entry point).
+loadBackendEnv();
 
-export interface MigrationTargetOptions {
-  connectionString?: string;
-  host?: string;
-  port?: number;
-  user?: string;
-  password?: string;
-  database?: string;
-  ssl?: boolean | object;
-  approvedProjectRef?: string;
-}
+export type MigrationTargetOptions = DatabaseTargetOptions;
+export type { ValidatedDatabaseConfig };
 
-export interface ValidatedDatabaseConfig {
-  host: string;
-  port: number;
-  user: string;
-  password?: string;
-  database: string;
-  ssl: boolean | object;
-  projectRef: string;
-  sanitizedTarget: string;
+/**
+ * Delegates to the single canonical PostgreSQL resolver in ../config/database.
+ * Kept as a named export for existing callers and migration-safety tests.
+ */
+export function deriveAndValidateDatabaseTarget(
+  options?: MigrationTargetOptions
+): ValidatedDatabaseConfig {
+  return resolveDatabaseConfig(options);
 }
 
 export interface AppliedMigration {
@@ -247,191 +244,6 @@ export function assertNonDestructiveSql(sql: string, filename: string = 'migrati
 }
 
 /**
- * Derives and validates the PostgreSQL database connection target against the approved project reference.
- * Prevents targeting mismatched databases, production databases, or unvalidated external hosts.
- */
-export function deriveAndValidateDatabaseTarget(options?: MigrationTargetOptions): ValidatedDatabaseConfig {
-  const envProjectRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '');
-  const approvedProjectRef = (options?.approvedProjectRef || envProjectRef || '').trim().toLowerCase();
-
-  if (!approvedProjectRef) {
-    throw new Error(
-      '[CONFIGURATION REJECTION] APPROVED_TEST_PROJECT_REF or SUPABASE_URL is required to derive database target.'
-    );
-  }
-
-  // Reject production references immediately
-  const prodRefs = (process.env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (prodRefs.includes(approvedProjectRef)) {
-    throw new Error(
-      `[CRITICAL DATABASE GUARD REJECTION] Target project "${approvedProjectRef}" is explicitly designated as PRODUCTION.`
-    );
-  }
-
-  let targetHost = '';
-  let targetPort = 5432;
-  let targetUser = 'postgres';
-  let targetPassword = '';
-  let targetDatabase = 'postgres';
-
-  // TLS Security: Prefer certificate-verified TLS.
-  // Standard Supabase endpoints use valid certificates from trusted public CAs.
-  // Custom CA certificates can be provided via DB_SSL_CA.
-  // Disabling verification requires explicit DB_SSL_INSECURE_ALLOW_UNVERIFIED=true with logged warning.
-  let sslOption: boolean | object;
-  if (options?.ssl !== undefined) {
-    sslOption = options.ssl;
-  } else if (process.env.DB_SSL_CA && fs.existsSync(process.env.DB_SSL_CA)) {
-    sslOption = {
-      rejectUnauthorized: true,
-      ca: fs.readFileSync(process.env.DB_SSL_CA, 'utf-8')
-    };
-  } else if (process.env.DB_SSL_INSECURE_ALLOW_UNVERIFIED === 'true') {
-    console.warn('\n⚠️  [SECURITY WARNING] Certificate verification explicitly bypassed via DB_SSL_INSECURE_ALLOW_UNVERIFIED=true.');
-    sslOption = { rejectUnauthorized: false };
-  } else {
-    // Default: Certificate-verified TLS
-    sslOption = { rejectUnauthorized: true };
-  }
-
-  // Parse connection string if provided
-  const rawConnString = options?.connectionString || process.env.DATABASE_URL || '';
-  if (rawConnString && rawConnString.trim() !== '') {
-    try {
-      const parsed = new URL(rawConnString);
-      targetHost = parsed.hostname;
-      if (parsed.port) {
-        targetPort = parseInt(parsed.port, 10);
-      }
-      if (parsed.username) {
-        targetUser = decodeURIComponent(parsed.username);
-      }
-      if (parsed.password) {
-        targetPassword = decodeURIComponent(parsed.password);
-      }
-      if (parsed.pathname && parsed.pathname.length > 1) {
-        targetDatabase = parsed.pathname.replace(/^\//, '');
-      }
-    } catch (parseErr: any) {
-      throw new Error(
-        `[CONFIGURATION REJECTION] Invalid DATABASE_URL connection string provided: ${sanitizeErrorMessage(parseErr.message || String(parseErr))}`
-      );
-    }
-  } else {
-    // Discrete options or environment variables
-    targetHost = options?.host || process.env.DB_HOST || process.env.PGHOST || '';
-    if (options?.port) {
-      targetPort = options.port;
-    } else if (process.env.DB_PORT || process.env.PGPORT) {
-      targetPort = parseInt(process.env.DB_PORT || process.env.PGPORT || '5432', 10);
-    }
-    targetUser = options?.user || process.env.DB_USER || process.env.PGUSER || 'postgres';
-    targetPassword = options?.password || process.env.DB_PASSWORD || process.env.SUPABASE_DB_PASSWORD || process.env.PGPASSWORD || '';
-    targetDatabase = options?.database || process.env.DB_NAME || process.env.PGDATABASE || 'postgres';
-  }
-
-  // If host is not explicitly specified, derive it deterministically from approved project ref
-  if (!targetHost || targetHost.trim() === '') {
-    targetHost = `db.${approvedProjectRef}.supabase.co`;
-  }
-
-  const normalizedHost = targetHost.trim().toLowerCase();
-
-  // Guard: Check if host or user targets any production project ref
-  for (const prodRef of prodRefs) {
-    if (normalizedHost.includes(prodRef) || targetUser.toLowerCase().includes(prodRef)) {
-      throw new Error(
-        `[CRITICAL DATABASE GUARD REJECTION] Target host "${targetHost}" targets production project reference "${prodRef}". Execution blocked.`
-      );
-    }
-  }
-
-  // Strict Hostname Validation:
-  // Remote Supabase migration runner only permits:
-  // 1. Direct Supabase hosts: db.<approved_project_ref>.supabase.co
-  // 2. Dedicated poolers: <approved_project_ref>.pooler.supabase.com
-  // 3. Supported shared poolers: aws-[a-z0-9-]+\.pooler\.supabase\.com (with project-qualified user: postgres.<approved_project_ref>)
-  // All other hosts (localhost, loopback, external domains containing project ref, or unrecognized patterns) are strictly rejected.
-
-  // Reject localhost and loopback addresses
-  const isLocal = ['localhost', '127.0.0.1', '::1'].includes(normalizedHost);
-  if (isLocal) {
-    throw new Error(
-      `[DATABASE TARGET REJECTION] Localhost/loopback host "${targetHost}" is rejected by the remote Supabase migration runner. Migrations must target the approved Supabase project.`
-    );
-  }
-
-  // Case 1: Supabase direct host db.<project_ref>.supabase.co
-  const directMatch = normalizedHost.match(/^db\.([a-z0-9_-]+)\.supabase\.co$/);
-  if (directMatch) {
-    const hostRef = directMatch[1];
-    if (hostRef !== approvedProjectRef) {
-      throw new Error(
-        `[DATABASE TARGET MISMATCH] Connection target host "${targetHost}" specifies project "${hostRef}", which does not match approved test project "${approvedProjectRef}".`
-      );
-    }
-  } else {
-    // Case 2: Supabase regional / shared pooler (e.g. aws-0-<region>.pooler.supabase.com)
-    // where user is postgres.<project_ref>
-    const isSharedPooler = /^aws-[a-z0-9-]+\.pooler\.supabase\.com$/.test(normalizedHost);
-    if (isSharedPooler) {
-      const userParts = targetUser.split('.');
-      if (userParts.length !== 2 || !userParts[0] || !userParts[1]) {
-        throw new Error(
-          `[DATABASE TARGET MISMATCH] Shared Supabase pooler requires a project-qualified username (e.g. postgres.<project_ref>), but received "${targetUser}".`
-        );
-      }
-      const userRef = userParts[1].toLowerCase();
-      if (userRef !== approvedProjectRef) {
-        throw new Error(
-          `[DATABASE TARGET MISMATCH] Connection user "${targetUser}" specifies project "${userRef}", which does not match approved test project "${approvedProjectRef}".`
-        );
-      }
-    } else {
-      // Case 3: Supabase dedicated pooler host <project_ref>.pooler.supabase.com
-      const poolerMatch = normalizedHost.match(/^([a-z0-9_-]+)\.pooler\.supabase\.com$/);
-      if (poolerMatch) {
-        const hostRef = poolerMatch[1];
-        if (hostRef !== approvedProjectRef) {
-          throw new Error(
-            `[DATABASE TARGET MISMATCH] Connection target host "${targetHost}" specifies project "${hostRef}", which does not match approved test project "${approvedProjectRef}".`
-          );
-        }
-      } else {
-        // Case 4: Any arbitrary external hostname or unrecognized format (even if containing approvedProjectRef) is strictly rejected
-        throw new Error(
-          `[DATABASE TARGET MISMATCH] Unrecognized or unauthorized database host "${targetHost}". Remote Supabase migration runner only permits direct Supabase hosts (db.<project_ref>.supabase.co), dedicated poolers (<project_ref>.pooler.supabase.com), or supported shared poolers (aws-*.pooler.supabase.com).`
-        );
-      }
-    }
-  }
-
-  // Verify credentials presence
-  if (!targetPassword || targetPassword.trim() === '') {
-    throw new Error(
-      `[CONFIGURATION REQUIRED] Missing database credentials for approved project "${approvedProjectRef}". Direct migration requires DB_PASSWORD or validated DATABASE_URL.`
-    );
-  }
-
-  const sanitizedTarget = `${targetUser}@${targetHost}:${targetPort}/${targetDatabase}`;
-
-  return {
-    host: targetHost,
-    port: targetPort,
-    user: targetUser,
-    password: targetPassword,
-    database: targetDatabase,
-    ssl: sslOption,
-    projectRef: approvedProjectRef,
-    sanitizedTarget
-  };
-}
-
-/**
  * Ensures public.schema_migrations tracking table exists.
  */
 export async function ensureSchemaMigrationsTable(
@@ -604,14 +416,7 @@ export async function run(): Promise<void> {
   }
 
   console.log(`Target: ${config.sanitizedTarget}`);
-  const client = new Client({
-    host: config.host,
-    port: config.port,
-    user: config.user,
-    password: config.password,
-    database: config.database,
-    ssl: config.ssl
-  });
+  const client = createPostgresClient(config);
 
   try {
     await client.connect();
@@ -913,14 +718,11 @@ export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditRep
   }
 
   console.log(`Target (read-only): ${config.sanitizedTarget}`);
-  const client = new Client({
-    host: config.host,
-    port: config.port,
-    user: config.user,
-    password: config.password,
-    database: config.database,
-    ssl: config.ssl,
-  });
+  console.log(
+    `Configuration source: ${config.source}; TLS certificate verification: enabled` +
+      `${config.caPath ? ' (Supabase CA certificate loaded)' : ' (system trust store)'}.`
+  );
+  const client = createPostgresClient(config);
 
   try {
     await client.connect();

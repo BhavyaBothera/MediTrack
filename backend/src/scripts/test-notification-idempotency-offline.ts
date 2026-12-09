@@ -1,5 +1,4 @@
-import path from 'path';
-import dotenv from 'dotenv';
+import { loadBackendEnv } from '../config/loadEnv';
 import { NotificationManager } from '../notifications/notificationManager';
 import { NotificationOutbox } from '../notifications/notificationOutbox';
 import { InAppProvider } from '../notifications/inAppProvider';
@@ -17,7 +16,7 @@ import {
 } from '../notifications/syntheticTestBoundary';
 import { createMockSupabaseClient } from './helpers/mockSupabaseClient';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+loadBackendEnv();
 
 class ControllableMockInAppProvider implements NotificationProvider {
   channelName = 'in_app' as const;

@@ -1307,6 +1307,7 @@ async function runMigrationSafetyTests() {
     const directConfig = deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: `db.${approvedRef}.supabase.co`,
+      user: 'postgres',
       password: 'test-password-123'
     });
     if (directConfig.host === `db.${approvedRef}.supabase.co` && directConfig.projectRef === approvedRef) {
@@ -1323,6 +1324,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: 'db.wrongproject.supabase.co',
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.2: Reject mismatched direct Supabase host', 'Expected mismatch error but call succeeded');
@@ -1339,6 +1341,7 @@ async function runMigrationSafetyTests() {
     const dedicatedConfig = deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: `${approvedRef}.pooler.supabase.com`,
+      user: 'postgres',
       password: 'test-password-123'
     });
     if (dedicatedConfig.host === `${approvedRef}.pooler.supabase.com` && dedicatedConfig.projectRef === approvedRef) {
@@ -1355,6 +1358,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: 'wrongproject.pooler.supabase.com',
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.4: Reject dedicated pooler with wrong project', 'Expected mismatch error but call succeeded');
@@ -1405,6 +1409,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: `${approvedRef}.attacker.com`,
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.7: Reject arbitrary external hostname containing project ref', 'Expected mismatch rejection');
@@ -1421,6 +1426,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: 'localhost',
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.8a: Reject localhost', 'Expected rejection but call succeeded');
@@ -1436,6 +1442,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: '127.0.0.1',
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.8b: Reject 127.0.0.1', 'Expected rejection but call succeeded');
@@ -1454,6 +1461,7 @@ async function runMigrationSafetyTests() {
     deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
       host: 'db.meditrack-prod-live.supabase.co',
+      user: 'postgres',
       password: 'test-password-123'
     });
     assertFail('Target Guard 2.9: Block production target host', 'Expected production rejection but call succeeded');
@@ -1494,6 +1502,8 @@ async function runMigrationSafetyTests() {
   try {
     const defaultTlsConfig = deriveAndValidateDatabaseTarget({
       approvedProjectRef: approvedRef,
+      host: 'aws-0-eu-west-1.pooler.supabase.com',
+      user: `postgres.${approvedRef}`,
       password: 'test-password-123'
     });
     if (typeof defaultTlsConfig.ssl === 'object' && (defaultTlsConfig.ssl as any).rejectUnauthorized === true) {

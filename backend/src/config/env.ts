@@ -1,7 +1,7 @@
-import dotenv from 'dotenv';
-import path from 'path';
+import { loadBackendEnv } from './loadEnv';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+// Single canonical, cwd-independent backend/.env loader shared by the whole backend.
+loadBackendEnv();
 
 export const env = {
   PORT: parseInt(process.env.PORT || '5000', 10),
