@@ -741,11 +741,14 @@ export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditRep
 }
 
 if (require.main === module) {
-  const runner = process.argv.includes('--audit-remote')
-    ? runRemoteMigrationAudit
-    : process.argv.includes('--preflight-005')
-    ? runReadOnlyPreflight005
-    : run;
+  const runner =
+    process.argv.includes('--repair-baseline') || process.argv.includes('--plan-baseline-repair')
+      ? () => import('./baselineRepair').then(m => m.runBaselineRepairCli())
+      : process.argv.includes('--audit-remote')
+      ? runRemoteMigrationAudit
+      : process.argv.includes('--preflight-005')
+      ? runReadOnlyPreflight005
+      : run;
   runner().catch((err) => {
     console.error('Migration aborted:', sanitizeErrorMessage(err.message || String(err)));
     process.exit(1);

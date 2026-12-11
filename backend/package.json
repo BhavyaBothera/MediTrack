@@ -22,6 +22,7 @@
     "test:api-concurrency": "ts-node src/scripts/test-api-concurrency.ts",
     "test:migration": "ts-node src/scripts/test-migration-safety.ts",
     "test:migration:offline": "ts-node src/scripts/test-migration-safety.ts --offline",
+    "test:baseline-repair:offline": "ts-node src/scripts/test-baseline-repair-offline.ts",
     "test:db-config": "ts-node src/scripts/test-database-config.ts",
     "test:isolation": "ts-node src/scripts/test-notification-isolation.ts",
     "test:idempotency:offline": "ts-node src/scripts/test-notification-idempotency-offline.ts",
