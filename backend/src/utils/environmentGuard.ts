@@ -15,6 +15,40 @@ export interface ValidatedSupabaseUrl {
 }
 
 /**
+ * Project references confirmed by the Supabase dashboard as MAIN PRODUCTION.
+ *
+ * These are treated as production UNCONDITIONALLY: regardless of NODE_ENV,
+ * regardless of PRODUCTION_PROJECT_REF being unset, and regardless of which
+ * environment variable (APPROVED_TEST_PROJECT_REF, SUPABASE_PROJECT_REF,
+ * DATABASE_URL, DB_HOST, DB_USER, JWT `ref` claim, or a CLI flag) names them.
+ * Removing or weakening this list is a security regression.
+ */
+export const KNOWN_PRODUCTION_PROJECT_REFS: readonly string[] = ['zadepztpubocvhjivlvj'] as const;
+
+/** Normalizes a project reference for case-insensitive comparison. */
+export function normalizeProjectRef(projectRef: string): string {
+  return String(projectRef || '').trim().toLowerCase();
+}
+
+/**
+ * Returns every production project reference the guard must reject for
+ * migration/test/destructive operations: the hardcoded dashboard-confirmed
+ * list plus any explicitly configured PRODUCTION_PROJECT_REF entries.
+ */
+export function getProductionProjectRefs(): string[] {
+  const configured = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '')
+    .split(',')
+    .map(normalizeProjectRef)
+    .filter(Boolean);
+  return Array.from(new Set([...KNOWN_PRODUCTION_PROJECT_REFS.map(normalizeProjectRef), ...configured]));
+}
+
+/** True when the project reference is a known/configured production project. */
+export function isKnownProductionProjectRef(projectRef: string): boolean {
+  return getProductionProjectRefs().includes(normalizeProjectRef(projectRef));
+}
+
+/**
  * Validates the complete SUPABASE_URL according to strict security invariants
  * and policy separation.
  *
@@ -32,7 +66,8 @@ export interface ValidatedSupabaseUrl {
  *      - Permits explicitly configured production project when running in legitimate production mode (NODE_ENV=production).
  *      - Rejects production project reference when running in non-production environments.
  *    - 'migration_test' policy:
- *      - Unconditionally rejects production project references regardless of NODE_ENV.
+ *      - Unconditionally rejects known production project references (dashboard-confirmed)
+ *        and configured PRODUCTION_PROJECT_REF entries regardless of NODE_ENV.
  *      - Requires explicit test authorization (TEST_EXECUTION_AUTHORIZED=true).
  *      - Requires and validates against approved test project reference.
  * 8. Explicit local-development mode only if explicitly enabled in non-production.
@@ -125,10 +160,7 @@ export function validateAndExtractSupabaseUrl(
   const currentProjectRef = match[1];
   const policy: SupabasePolicyMode = options?.policy || 'application';
 
-  const productionRefs = (process.env.PRODUCTION_PROJECT_REF || env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
+  const productionRefs = getProductionProjectRefs();
 
   const isDesignatedProduction =
     productionRefs.length > 0 && productionRefs.includes(currentProjectRef.toLowerCase());
@@ -302,6 +334,22 @@ export function validateAndExtractSupabaseUrl(
 }
 
 /**
+ * Extracts the Supabase project reference from a JWT `ref` claim without
+ * verifying the signature (the signature is validated by Supabase itself).
+ * Returns an empty string for malformed or absent tokens. Secrets are never logged.
+ */
+export function extractJwtProjectRef(token?: string): string {
+  const parts = String(token || '').trim().split('.');
+  if (parts.length !== 3) return '';
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+    return typeof payload?.ref === 'string' ? normalizeProjectRef(payload.ref) : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Extracts and strictly validates the Supabase project reference from a URL.
  * e.g., "https://zadepztpubocvhjivlvj.supabase.co" -> "zadepztpubocvhjivlvj"
  * Returns empty string if the URL is invalid, insecure, or fails strict validation.
@@ -379,6 +427,21 @@ export function assertSafeExecutionEnvironment(operationName: string): void {
     const errorMsg = `[CONFIGURATION REJECTION] Operation "${operationName}" was blocked! ${err.message}`;
     console.error(`\n🚨 ${errorMsg}\n`);
     throw new Error(errorMsg);
+  }
+
+  // 5. Supabase API keys must belong to the same project as the URL. A stale
+  // production key alongside a staging URL is a configuration mismatch and is
+  // rejected before any client is initialized. Absent keys are allowed here
+  // because not every caller needs API-key access.
+  for (const keyName of ['SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'SUPABASE_SECRET_KEY'] as const) {
+    const jwtRef = extractJwtProjectRef(process.env[keyName]);
+    if (jwtRef && jwtRef !== currentProjectRef.toLowerCase()) {
+      const errorMsg =
+        `[DATABASE TARGET MISMATCH] Operation "${operationName}" was blocked! ` +
+        `${keyName} JWT ref claim identifies project "${jwtRef}", but SUPABASE_URL targets "${currentProjectRef}".`;
+      console.error(`\n🚨 ${errorMsg}\n`);
+      throw new Error(errorMsg);
+    }
   }
 
   console.log(

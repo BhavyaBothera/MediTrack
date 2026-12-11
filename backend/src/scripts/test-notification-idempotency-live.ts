@@ -328,7 +328,7 @@ async function runLiveNotificationIdempotencySuite() {
     let dbConfig: ReturnType<typeof deriveAndValidateDatabaseTarget> | null = null;
     try {
       dbConfig = deriveAndValidateDatabaseTarget({
-        approvedProjectRef: process.env.APPROVED_TEST_PROJECT_REF || 'zadepztpubocvhjivlvj',
+        approvedProjectRef: process.env.APPROVED_TEST_PROJECT_REF || '',
       });
     } catch (cfgErr: any) {
       assertBlocked(

@@ -1,7 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { extractProjectRef } from '../utils/environmentGuard';
+import {
+  extractProjectRef,
+  getProductionProjectRefs,
+  isKnownProductionProjectRef,
+} from '../utils/environmentGuard';
 import {
   resolveDatabaseConfig,
   createPostgresClient,
@@ -26,7 +30,40 @@ import {
   normalizeTriggerDef,
 } from './baselineSchemaManifest';
 
-export const APPROVED_BASELINE_REPAIR_PROJECT_REF = 'zadepztpubocvhjivlvj' as const;
+/**
+ * Resolves the ONLY project baseline ledger repair may target.
+ *
+ * Phase 4.7C: the previously hardcoded target (zadepztpubocvhjivlvj) was
+ * confirmed by the Supabase dashboard to be MAIN PRODUCTION, so it is now a
+ * hard-rejected production identity. The operator must explicitly configure a
+ * separate staging project reference; there is no default and no fallback.
+ */
+export function resolveBaselineRepairProjectRef(): string {
+  const ref = (process.env.BASELINE_REPAIR_PROJECT_REF || '').trim().toLowerCase();
+
+  if (!ref) {
+    throw new Error(
+      '[BASELINE PROJECT IDENTITY REJECTION] BASELINE_REPAIR_PROJECT_REF is required. ' +
+        'Baseline repair is only permitted against an explicitly configured, non-production staging project.'
+    );
+  }
+
+  if (!/^[a-z0-9_-]+$/.test(ref)) {
+    throw new Error(
+      `[BASELINE PROJECT IDENTITY REJECTION] Malformed BASELINE_REPAIR_PROJECT_REF ("${ref}"). ` +
+        'It must contain only letters, digits, "_" or "-".'
+    );
+  }
+
+  if (isKnownProductionProjectRef(ref) || getProductionProjectRefs().includes(ref)) {
+    throw new Error(
+      `[CRITICAL DATABASE GUARD REJECTION] BASELINE_REPAIR_PROJECT_REF "${ref}" is a confirmed PRODUCTION project. ` +
+        'Baseline ledger repair against production is unconditionally prohibited.'
+    );
+  }
+
+  return ref;
+}
 export const BASELINE_ADVISORY_LOCK_KEY1 = 472026;
 export const BASELINE_ADVISORY_LOCK_KEY2 = 1;
 
@@ -305,10 +342,11 @@ export function assertBaselineRepairAuthorization(options?: { confirmExecute?: b
 }
 
 /**
- * Fail-closed project identity validation for `zadepztpubocvhjivlvj`.
- * Requires consistent non-production identity across SUPABASE_URL, APPROVED_TEST_PROJECT_REF,
- * optional SUPABASE_PROJECT_REF / JWT claim, AND PostgreSQL connection settings (never relying
- * solely on NODE_ENV=development or APPROVED_TEST_PROJECT_REF).
+ * Fail-closed project identity validation for the configured staging project.
+ * Requires a consistent non-production identity across BASELINE_REPAIR_PROJECT_REF,
+ * SUPABASE_URL, APPROVED_TEST_PROJECT_REF, optional SUPABASE_PROJECT_REF / JWT claim,
+ * AND PostgreSQL connection settings (never relying solely on NODE_ENV=development
+ * or APPROVED_TEST_PROJECT_REF).
  */
 export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOptions): void {
   const currentEnv = (process.env.NODE_ENV || 'development').trim().toLowerCase();
@@ -318,16 +356,8 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
     );
   }
 
-  const prodRefs = (process.env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (prodRefs.includes(APPROVED_BASELINE_REPAIR_PROJECT_REF)) {
-    throw new Error(
-      `[CRITICAL DATABASE GUARD REJECTION] Approved target "${APPROVED_BASELINE_REPAIR_PROJECT_REF}" is listed in PRODUCTION_PROJECT_REF.`
-    );
-  }
+  const approvedRef = resolveBaselineRepairProjectRef();
+  const prodRefs = getProductionProjectRefs();
 
   const rawSupabaseUrl = (process.env.SUPABASE_URL || '').trim();
   const urlRef = extractProjectRef(rawSupabaseUrl).toLowerCase();
@@ -340,33 +370,33 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
   const envApprovedRef = (process.env.APPROVED_TEST_PROJECT_REF || '').trim().toLowerCase();
   if (envApprovedRef && prodRefs.includes(envApprovedRef)) {
     throw new Error(
-      `[CRITICAL DATABASE GUARD REJECTION] APPROVED_TEST_PROJECT_REF "${envApprovedRef}" matches PRODUCTION_PROJECT_REF.`
+      `[CRITICAL DATABASE GUARD REJECTION] APPROVED_TEST_PROJECT_REF "${envApprovedRef}" matches a production project reference.`
     );
   }
 
   const explicitRef = (dbOptions?.approvedProjectRef || '').trim().toLowerCase();
-  if (explicitRef && (prodRefs.includes(explicitRef) || explicitRef !== APPROVED_BASELINE_REPAIR_PROJECT_REF)) {
+  if (explicitRef && (prodRefs.includes(explicitRef) || explicitRef !== approvedRef)) {
     throw new Error(
-      `[BASELINE PROJECT IDENTITY REJECTION] Explicit project "${explicitRef}" does not match required non-production project "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+      `[BASELINE PROJECT IDENTITY REJECTION] Explicit project "${explicitRef}" does not match required non-production project "${approvedRef}".`
     );
   }
 
-  if (!envApprovedRef || envApprovedRef !== APPROVED_BASELINE_REPAIR_PROJECT_REF) {
+  if (!envApprovedRef || envApprovedRef !== approvedRef) {
     throw new Error(
-      `[BASELINE PROJECT IDENTITY REJECTION] APPROVED_TEST_PROJECT_REF ("${envApprovedRef || 'missing'}") must equal "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+      `[BASELINE PROJECT IDENTITY REJECTION] APPROVED_TEST_PROJECT_REF ("${envApprovedRef || 'missing'}") must equal "${approvedRef}".`
     );
   }
 
-  if (!rawSupabaseUrl || urlRef !== APPROVED_BASELINE_REPAIR_PROJECT_REF) {
+  if (!rawSupabaseUrl || urlRef !== approvedRef) {
     throw new Error(
-      `[BASELINE PROJECT IDENTITY REJECTION] SUPABASE_URL project ref ("${urlRef || 'missing'}") must equal "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+      `[BASELINE PROJECT IDENTITY REJECTION] SUPABASE_URL project ref ("${urlRef || 'missing'}") must equal "${approvedRef}".`
     );
   }
 
   const envSupabaseRef = (process.env.SUPABASE_PROJECT_REF || '').trim().toLowerCase();
-  if (envSupabaseRef && (prodRefs.includes(envSupabaseRef) || envSupabaseRef !== APPROVED_BASELINE_REPAIR_PROJECT_REF)) {
+  if (envSupabaseRef && (prodRefs.includes(envSupabaseRef) || envSupabaseRef !== approvedRef)) {
     throw new Error(
-      `[BASELINE PROJECT IDENTITY REJECTION] SUPABASE_PROJECT_REF ("${envSupabaseRef}") does not match "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+      `[BASELINE PROJECT IDENTITY REJECTION] SUPABASE_PROJECT_REF ("${envSupabaseRef}") does not match "${approvedRef}".`
     );
   }
 
@@ -377,9 +407,9 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
         `[CRITICAL DATABASE GUARD REJECTION] ${keyName} JWT claim identifies production project "${jwtRef}".`
       );
     }
-    if (jwtRef && jwtRef !== APPROVED_BASELINE_REPAIR_PROJECT_REF) {
+    if (jwtRef && jwtRef !== approvedRef) {
       throw new Error(
-        `[BASELINE PROJECT IDENTITY REJECTION] ${keyName} JWT claim targets project "${jwtRef}", expected "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+        `[BASELINE PROJECT IDENTITY REJECTION] ${keyName} JWT claim targets project "${jwtRef}", expected "${approvedRef}".`
       );
     }
   }
@@ -402,7 +432,7 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
 
   if (!connStr && !hostOpt) {
     throw new Error(
-      `[BASELINE PROJECT IDENTITY REJECTION] Remote PostgreSQL target cannot be established: set DATABASE_URL or DB_HOST for "${APPROVED_BASELINE_REPAIR_PROJECT_REF}".`
+      `[BASELINE PROJECT IDENTITY REJECTION] Remote PostgreSQL target cannot be established: set DATABASE_URL or DB_HOST for "${approvedRef}".`
     );
   }
 
@@ -412,7 +442,7 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
     password:
       dbOptions?.password ||
       (connStr ? undefined : process.env.DB_PASSWORD || process.env.SUPABASE_DB_PASSWORD || process.env.PGPASSWORD || 'offline-identity-check-placeholder'),
-    approvedProjectRef: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+    approvedProjectRef: approvedRef,
   });
 
   // Also reject conflicting discrete DB_HOST/DB_USER leftover alongside DATABASE_URL
@@ -422,9 +452,9 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
     if (staleHost || staleUser) {
       resolveDatabaseConfig({
         host: staleHost || 'aws-0-placeholder.pooler.supabase.com',
-        user: staleUser || `postgres.${APPROVED_BASELINE_REPAIR_PROJECT_REF}`,
+        user: staleUser || `postgres.${approvedRef}`,
         password: 'offline-conflict-check-placeholder',
-        approvedProjectRef: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+        approvedProjectRef: approvedRef,
       });
     }
   }
@@ -434,7 +464,7 @@ export function resolveBaselineRepairDbConfig(dbOptions?: DatabaseTargetOptions)
   assertBaselineRepairProjectIdentity(dbOptions);
   return resolveDatabaseConfig({
     ...dbOptions,
-    approvedProjectRef: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+    approvedProjectRef: resolveBaselineRepairProjectRef(),
   });
 }
 
@@ -1021,7 +1051,7 @@ export async function verifyBaselineRepairInvariantsPg(
   }
 
   return {
-    approvedProjectRef: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+    approvedProjectRef: resolveBaselineRepairProjectRef(),
     transactionState,
     localFiles,
     ledgerState,
@@ -1063,7 +1093,7 @@ export function buildBaselineRepairSqlPlan(
 
   return [
     `-- ============================================================================`,
-    `-- MediTrack Phase 4.7B Atomic Baseline Ledger Repair (Target: ${APPROVED_BASELINE_REPAIR_PROJECT_REF})`,
+    `-- MediTrack Phase 4.7B Atomic Baseline Ledger Repair (Target: ${resolveBaselineRepairProjectRef()})`,
     `-- Never re-executes 001-005 DDL and never overwrites existing schema_migrations rows.`,
     `-- Application-layer executeBaselineRepair() acquires pg_advisory_xact_lock(${BASELINE_ADVISORY_LOCK_KEY1}, ${BASELINE_ADVISORY_LOCK_KEY2})`,
     `-- and rechecks all 17 tables, 223 columns, 85 constraints, 51 indexes, 12 triggers,`,
@@ -1228,6 +1258,9 @@ export async function runBaselineRepairCli(): Promise<void> {
         '[CRITICAL SECURITY REJECTION] Baseline repair plan refused in NODE_ENV=production.'
       );
     }
+    // Fail closed before printing anything unless an explicit non-production
+    // staging target is configured. The plan itself performs no DB connection.
+    resolveBaselineRepairProjectRef();
     console.log('--- MediTrack Baseline Repair Plan (--plan-baseline-repair; zero DB connections/writes) ---');
     console.log(buildBaselineRepairSqlPlan());
     return;

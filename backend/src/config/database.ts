@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { Client } from 'pg';
-import { extractProjectRef } from '../utils/environmentGuard';
+import { extractProjectRef, getProductionProjectRefs } from '../utils/environmentGuard';
 import { BACKEND_ROOT } from './loadEnv';
 
 /**
@@ -99,10 +99,7 @@ function resolveApprovedProjectRef(options?: DatabaseTargetOptions): string {
     );
   }
 
-  const prodRefs = (process.env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
+  const prodRefs = getProductionProjectRefs();
 
   if (prodRefs.includes(approved)) {
     throw configError(
@@ -273,10 +270,7 @@ function validateTarget(approvedProjectRef: string, host: string, user: string):
     );
   }
 
-  const prodRefs = (process.env.PRODUCTION_PROJECT_REF || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
+  const prodRefs = getProductionProjectRefs();
 
   for (const prodRef of prodRefs) {
     if (normalizedHost.includes(prodRef)) {

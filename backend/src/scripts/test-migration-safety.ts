@@ -884,7 +884,7 @@ async function runMigrationSafetyTests() {
     incomplete++;
   }
 
-  const approvedRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '') || 'zadepztpubocvhjivlvj';
+  const approvedRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '') || 'meditrack-staging-test-ref';
   const migrationsDir = path.resolve(__dirname, '../../migrations');
 
   // =========================================================================

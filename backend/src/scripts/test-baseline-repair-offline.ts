@@ -2,7 +2,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
-  APPROVED_BASELINE_REPAIR_PROJECT_REF,
   BASELINE_ADVISORY_LOCK_KEY1,
   BASELINE_ADVISORY_LOCK_KEY2,
   EXPECTED_ALL_TABLES,
@@ -26,19 +25,26 @@ import { runMigrations } from './migrate';
 
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
 
+// Synthetic non-production staging identity used by this offline suite.
+// It must NEVER be a real Supabase project reference.
+const STAGING_TEST_PROJECT_REF = 'offline-staging-project-ref';
+const PRODUCTION_PROJECT_REF = 'zadepztpubocvhjivlvj';
+
 const BASE_ENV: Record<string, string> = {
   NODE_ENV: 'development',
   TEST_EXECUTION_AUTHORIZED: 'true',
   BASELINE_REPAIR_AUTHORIZED: 'true',
-  APPROVED_TEST_PROJECT_REF: APPROVED_BASELINE_REPAIR_PROJECT_REF,
-  SUPABASE_URL: `https://${APPROVED_BASELINE_REPAIR_PROJECT_REF}.supabase.co`,
-  DATABASE_URL: `postgresql://postgres.${APPROVED_BASELINE_REPAIR_PROJECT_REF}:offline-test-pass@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres`,
+  BASELINE_REPAIR_PROJECT_REF: STAGING_TEST_PROJECT_REF,
+  APPROVED_TEST_PROJECT_REF: STAGING_TEST_PROJECT_REF,
+  SUPABASE_URL: `https://${STAGING_TEST_PROJECT_REF}.supabase.co`,
+  DATABASE_URL: `postgresql://postgres.${STAGING_TEST_PROJECT_REF}:offline-test-pass@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres`,
 };
 
 const MANAGED_KEYS = [
   'NODE_ENV',
   'TEST_EXECUTION_AUTHORIZED',
   'BASELINE_REPAIR_AUTHORIZED',
+  'BASELINE_REPAIR_PROJECT_REF',
   'APPROVED_TEST_PROJECT_REF',
   'PRODUCTION_PROJECT_REF',
   'SUPABASE_URL',
@@ -797,7 +803,7 @@ async function main() {
 
     // 7. Strict fail-closed project identity & unconditional production rejection
     await runCase('7. Project identity fails closed if unestablished, mismatched, or marked production regardless of NODE_ENV/APPROVED_TEST_PROJECT_REF', async () => {
-      // Missing DATABASE_URL / DB_HOST fails closed even with NODE_ENV=development & APPROVED_TEST_PROJECT_REF=zadepztpubocvhjivlvj
+      // Missing DATABASE_URL / DB_HOST fails closed even with a valid staging identity
       await withEnv({ DATABASE_URL: undefined, DB_HOST: undefined }, () =>
         expectReject(
           () => assertBaselineRepairProjectIdentity(),
@@ -833,7 +839,7 @@ async function main() {
       await withEnv(
         {
           NODE_ENV: 'development',
-          APPROVED_TEST_PROJECT_REF: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+          APPROVED_TEST_PROJECT_REF: STAGING_TEST_PROJECT_REF,
           PRODUCTION_PROJECT_REF: 'prod-target-ref',
           SUPABASE_URL: 'https://prod-target-ref.supabase.co',
         },
@@ -842,10 +848,29 @@ async function main() {
       await withEnv(
         {
           NODE_ENV: 'development',
-          APPROVED_TEST_PROJECT_REF: APPROVED_BASELINE_REPAIR_PROJECT_REF,
-          PRODUCTION_PROJECT_REF: APPROVED_BASELINE_REPAIR_PROJECT_REF,
+          APPROVED_TEST_PROJECT_REF: STAGING_TEST_PROJECT_REF,
+          PRODUCTION_PROJECT_REF: STAGING_TEST_PROJECT_REF,
         },
-        () => expectReject(() => assertBaselineRepairProjectIdentity(), '[CRITICAL DATABASE GUARD REJECTION]', 'approved listed in prod')
+        () => expectReject(() => assertBaselineRepairProjectIdentity(), '[CRITICAL DATABASE GUARD REJECTION]', 'staging listed in prod')
+      );
+
+      // Dashboard-confirmed production identity is rejected even when
+      // PRODUCTION_PROJECT_REF is unset and every non-production flag says allowed.
+      await withEnv(
+        {
+          NODE_ENV: 'development',
+          BASELINE_REPAIR_PROJECT_REF: PRODUCTION_PROJECT_REF,
+          APPROVED_TEST_PROJECT_REF: PRODUCTION_PROJECT_REF,
+          SUPABASE_URL: `https://${PRODUCTION_PROJECT_REF}.supabase.co`,
+          DATABASE_URL: `postgresql://postgres.${PRODUCTION_PROJECT_REF}:offline-test-pass@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres`,
+          PRODUCTION_PROJECT_REF: undefined,
+        },
+        () => expectReject(() => assertBaselineRepairProjectIdentity(), '[CRITICAL DATABASE GUARD REJECTION]', 'known production identity')
+      );
+
+      // Missing explicit staging baseline target fails closed (no default/fallback).
+      await withEnv({ BASELINE_REPAIR_PROJECT_REF: undefined }, () =>
+        expectReject(() => assertBaselineRepairProjectIdentity(), 'BASELINE_REPAIR_PROJECT_REF is required', 'missing baseline target')
       );
       await withEnv({ NODE_ENV: 'production' }, () =>
         expectReject(() => assertBaselineRepairProjectIdentity(), '[CRITICAL SECURITY REJECTION]', 'NODE_ENV=production')
@@ -1016,16 +1041,18 @@ async function main() {
     });
 
     // 12. SQL plan includes pg_advisory_xact_lock, read-only guard, and non-overwriting inserts
-    await runCase('12. buildBaselineRepairSqlPlan() outputs advisory lock, read-only guard, 001-005 SHA-256 hashes, and ON CONFLICT DO NOTHING', () => {
-      const sql = buildBaselineRepairSqlPlan(MIGRATIONS_DIR);
-      assert(sql.includes('BEGIN;') && sql.includes('COMMIT;'), 'missing transaction block');
-      assert(sql.includes(`SELECT pg_advisory_xact_lock(${BASELINE_ADVISORY_LOCK_KEY1}, ${BASELINE_ADVISORY_LOCK_KEY2});`), 'missing advisory lock');
-      assert(sql.includes("current_setting('transaction_read_only') = 'on'"), 'missing read-only SQL check');
-      assert(sql.includes('CREATE TABLE IF NOT EXISTS public.schema_migrations'), 'missing ledger DDL');
-      assert(sql.includes('ON CONFLICT (version) DO NOTHING'), 'missing DO NOTHING conflict guard');
-      assert(sql.includes('ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0'), 'missing 005 SHA-256');
-      assert(!sql.includes('ON CONFLICT (version) DO UPDATE'), 'must never overwrite ledger rows');
-    });
+    await runCase('12. buildBaselineRepairSqlPlan() outputs advisory lock, read-only guard, 001-005 SHA-256 hashes, and ON CONFLICT DO NOTHING', () =>
+      withEnv({}, () => {
+        const sql = buildBaselineRepairSqlPlan(MIGRATIONS_DIR);
+        assert(sql.includes('BEGIN;') && sql.includes('COMMIT;'), 'missing transaction block');
+        assert(sql.includes(`SELECT pg_advisory_xact_lock(${BASELINE_ADVISORY_LOCK_KEY1}, ${BASELINE_ADVISORY_LOCK_KEY2});`), 'missing advisory lock');
+        assert(sql.includes("current_setting('transaction_read_only') = 'on'"), 'missing read-only SQL check');
+        assert(sql.includes('CREATE TABLE IF NOT EXISTS public.schema_migrations'), 'missing ledger DDL');
+        assert(sql.includes('ON CONFLICT (version) DO NOTHING'), 'missing DO NOTHING conflict guard');
+        assert(sql.includes('ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0'), 'missing 005 SHA-256');
+        assert(!sql.includes('ON CONFLICT (version) DO UPDATE'), 'must never overwrite ledger rows');
+      })
+    );
   } finally {
     for (const dir of tmpDirs) {
       fs.rmSync(dir, { recursive: true, force: true });

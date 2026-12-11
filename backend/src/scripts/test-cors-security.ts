@@ -193,12 +193,20 @@ async function runCorsAndSecurityTests() {
   const savedTestAuth = process.env.TEST_EXECUTION_AUTHORIZED;
   const savedProdRef = process.env.PRODUCTION_PROJECT_REF;
   const savedTestRef = process.env.APPROVED_TEST_PROJECT_REF;
+  const savedServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const savedAnonKey = process.env.SUPABASE_ANON_KEY;
+  const savedSecretKey = process.env.SUPABASE_SECRET_KEY;
 
   try {
+    // Use no API keys in this isolation section: a real backend/.env key would
+    // belong to production and must not be accepted alongside a staging URL.
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.SUPABASE_SECRET_KEY;
     // Test 3.1: Approved test database with authorization passes in development
     process.env.NODE_ENV = 'development';
-    process.env.SUPABASE_URL = 'https://zadepztpubocvhjivlvj.supabase.co';
-    process.env.APPROVED_TEST_PROJECT_REF = 'zadepztpubocvhjivlvj';
+    process.env.SUPABASE_URL = 'https://meditrack-staging-test-ref.supabase.co';
+    process.env.APPROVED_TEST_PROJECT_REF = 'meditrack-staging-test-ref';
     process.env.PRODUCTION_PROJECT_REF = 'meditrack-prod-cluster';
     process.env.TEST_EXECUTION_AUTHORIZED = 'true';
 
@@ -212,6 +220,25 @@ async function runCorsAndSecurityTests() {
     assert(
       'assertSafeExecutionEnvironment permits execution when database matches APPROVED_TEST_PROJECT_REF and authorized',
       authorizedPassed
+    );
+
+    // Test 3.1b: dashboard-confirmed production is rejected even when it is the
+    // configured APPROVED_TEST_PROJECT_REF and PRODUCTION_PROJECT_REF is unset.
+    process.env.SUPABASE_URL = 'https://zadepztpubocvhjivlvj.supabase.co';
+    process.env.APPROVED_TEST_PROJECT_REF = 'zadepztpubocvhjivlvj';
+    delete process.env.PRODUCTION_PROJECT_REF;
+    let knownProductionBlocked = false;
+    let knownProductionError = '';
+    try {
+      assertSafeExecutionEnvironment('Attempted Mutation on Known Production');
+    } catch (err: any) {
+      knownProductionBlocked = true;
+      knownProductionError = err.message;
+    }
+    assert(
+      'Dashboard-confirmed production reference is rejected even when APPROVED_TEST_PROJECT_REF names it and PRODUCTION_PROJECT_REF is unset',
+      knownProductionBlocked && knownProductionError.includes('PRODUCTION'),
+      `Error: ${knownProductionError}`
     );
 
     // Test 3.2: NODE_ENV=development CANNOT bypass the production database guard!
@@ -251,7 +278,7 @@ async function runCorsAndSecurityTests() {
     );
 
     // Test 3.4a: Missing test authorization flag is strictly blocked
-    process.env.SUPABASE_URL = 'https://zadepztpubocvhjivlvj.supabase.co';
+    process.env.SUPABASE_URL = 'https://meditrack-staging-test-ref.supabase.co';
     delete process.env.TEST_EXECUTION_AUTHORIZED;
     delete process.env.ALLOW_TEST_MUTATIONS;
     const origArgv = [...process.argv];
@@ -326,7 +353,7 @@ async function runCorsAndSecurityTests() {
 
     // Test 3.6: Missing APPROVED_TEST_PROJECT_REF fails closed
     process.env.NODE_ENV = 'development';
-    process.env.SUPABASE_URL = 'https://zadepztpubocvhjivlvj.supabase.co';
+    process.env.SUPABASE_URL = 'https://meditrack-staging-test-ref.supabase.co';
     process.env.TEST_EXECUTION_AUTHORIZED = 'true';
     delete process.env.APPROVED_TEST_PROJECT_REF;
     (env as any).APPROVED_TEST_PROJECT_REF = '';
@@ -346,7 +373,7 @@ async function runCorsAndSecurityTests() {
     );
 
     // Test 3.7: Missing SUPABASE_URL fails closed
-    process.env.APPROVED_TEST_PROJECT_REF = 'zadepztpubocvhjivlvj';
+    process.env.APPROVED_TEST_PROJECT_REF = 'meditrack-staging-test-ref';
     delete process.env.SUPABASE_URL;
     (env as any).SUPABASE_URL = '';
 
@@ -371,6 +398,12 @@ async function runCorsAndSecurityTests() {
     process.env.PRODUCTION_PROJECT_REF = savedProdRef;
     process.env.APPROVED_TEST_PROJECT_REF = savedTestRef;
     (env as any).APPROVED_TEST_PROJECT_REF = savedTestRef;
+    if (savedServiceKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = savedServiceKey;
+    if (savedAnonKey === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = savedAnonKey;
+    if (savedSecretKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = savedSecretKey;
   }
 
   // -------------------------------------------------------------------------
