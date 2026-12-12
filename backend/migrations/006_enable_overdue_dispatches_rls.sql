@@ -1,0 +1,25 @@
+-- ====================================================================
+-- MediTrack - Database Migration 006: Enable RLS on overdue_alert_dispatches
+-- ====================================================================
+-- Purpose:
+-- Migration 003 created public.overdue_alert_dispatches without enabling RLS,
+-- leaving the table reachable through PostgREST by anon/authenticated subject
+-- only to inherited table grants. The table is backend-internal delivery state
+-- written exclusively by the scheduler through Supabase's service_role client
+-- (migrations 003 and 004) and must not be exposed to end-user roles.
+--
+-- This migration enables RLS and deliberately adds ZERO policies, producing a
+-- default-deny table for anon/authenticated. The backend keeps working because:
+--   1. Supabase's service_role has BYPASSRLS, and supabaseAdmin uses it.
+--   2. The only RPC touching this table, fenced_update_overdue_dispatch, is
+--      SECURITY DEFINER and granted to service_role only (migration 004).
+--
+-- Idempotency:
+-- ALTER TABLE ... ENABLE ROW LEVEL SECURITY is a no-op when RLS is already
+-- enabled. The migration runner additionally records version 006 with a
+-- SHA-256 checksum and skips this file on subsequent runs.
+--
+-- DO NOT add policies here. Default-deny is the intended access model.
+-- ====================================================================
+
+ALTER TABLE public.overdue_alert_dispatches ENABLE ROW LEVEL SECURITY;

@@ -474,6 +474,21 @@ class TransactionalMockPgClient {
       return { rowCount: this.state.duplicateGroups.length, rows: this.state.duplicateGroups };
     }
 
+    // Migration 006 (applied by runMigrations, never by baseline ledger repair).
+    // ENABLE ROW LEVEL SECURITY is idempotent on the real backend.
+    const executableSql = trimmed
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/--.*$/gm, '')
+      .trim();
+    if (executableSql === 'ALTER TABLE public.overdue_alert_dispatches ENABLE ROW LEVEL SECURITY;') {
+      const table = this.state.tables.get('overdue_alert_dispatches');
+      if (!table) {
+        throw new Error('relation "public.overdue_alert_dispatches" does not exist');
+      }
+      table.rls_enabled = true;
+      return { rowCount: 0, rows: [] };
+    }
+
     throw new Error(`Unexpected mock SQL query: ${trimmed}`);
   }
 }
@@ -529,7 +544,7 @@ async function main() {
 
   try {
     // 1. Healthy atomic repair + advisory lock ordering + full parity counts + runMigrations compatibility
-    await runCase('1. Healthy repair verifies 17T/223C/85K/51I/12Tr/5Fn/12Pol inside BEGIN, locks via pg_advisory_xact_lock, preserves RLS, and runMigrations skips all 5', async () => {
+    await runCase('1. Healthy repair verifies 17T/223C/85K/51I/12Tr/5Fn/12Pol inside BEGIN, locks via pg_advisory_xact_lock, preserves RLS, and leaves 006 for the runner', async () => {
       await withEnv({}, async () => {
         const client = new TransactionalMockPgClient(buildHealthyRemoteState());
         const res = await executeBaselineRepair(client, { migrationsDir: MIGRATIONS_DIR, confirmExecute: true });
@@ -562,8 +577,18 @@ async function main() {
         );
         assert(!touchedMigrationDdl, 'repair must never replay 001-005 DDL or alter RLS');
 
+        // Baseline repair must never mark 006 as applied; the runner applies it afterwards.
         const summary = await runMigrations(client, MIGRATIONS_DIR);
-        assert(summary.applied === 0 && summary.skipped === 5, `expected 0 applied/5 skipped, got ${JSON.stringify(summary)}`);
+        assert(
+          summary.applied === 1 &&
+            summary.skipped === 5 &&
+            summary.appliedVersions.join(',') === '006',
+          `expected only 006 applied after repair, got ${JSON.stringify(summary)}`
+        );
+        assert(
+          client.state.ledgerRows.get('006')?.name === '006_enable_overdue_dispatches_rls.sql',
+          'expected runner to record migration 006'
+        );
       });
     });
 

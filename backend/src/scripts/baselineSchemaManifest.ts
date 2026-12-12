@@ -347,3 +347,44 @@ export const EXPECTED_RLS_POLICIES: readonly ExpectedRlsPolicySpec[] = [
   { schema: 'storage', table: 'objects', name: 'Patients can upload prescriptions', permissive: 'PERMISSIVE', roles: '{public}', cmd: 'INSERT', qual: null, withCheck: "((bucket_id = 'prescriptions'::text) AND ((auth.uid())::text = (storage.foldername(name))[1]))" },
 ];
 
+/**
+ * Migration 006 (RLS gap correction). Kept separate from
+ * HISTORICAL_BASELINE_MIGRATIONS on purpose: baseline ledger repair must never
+ * insert 006 as already applied. It is applied only by the migration runner.
+ */
+export const EXPECTED_MIGRATION_006 = {
+  version: '006',
+  file: '006_enable_overdue_dispatches_rls.sql',
+  sha256: 'f1c0c466ae57d5fb4ae33b9d9d336ad346b07018888db0e7e4d93d4cfe9277cb',
+} as const;
+
+/**
+ * All 17 application tables that must have RLS enabled. The first 16 come from
+ * migration 001; overdue_alert_dispatches is enabled by migration 006.
+ */
+export const EXPECTED_RLS_ENABLED_TABLES: readonly string[] = [
+  'profiles',
+  'doctors',
+  'medicines',
+  'medication_schedules',
+  'scheduled_doses',
+  'medication_logs',
+  'patient_caretaker_relationships',
+  'caretaker_permissions',
+  'prescriptions',
+  'prescription_revisions',
+  'medicine_inventory',
+  'inventory_transactions',
+  'notifications',
+  'notification_preferences',
+  'notification_delivery_logs',
+  'audit_logs',
+  'overdue_alert_dispatches',
+];
+
+/**
+ * Tables whose intended access model is default-deny: RLS enabled and exactly
+ * zero policies. Do not add policies for these tables.
+ */
+export const EXPECTED_DEFAULT_DENY_TABLES: readonly string[] = ['overdue_alert_dispatches'];
+

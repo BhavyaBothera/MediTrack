@@ -1,0 +1,3 @@
+# Migration checksums are SHA-256 over exact file bytes. Force LF in the
+# working tree so Windows (core.autocrlf=true) checkouts do not alter them.
+*.sql text eol=lf

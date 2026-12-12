@@ -18,6 +18,7 @@ import {
   validateAndExtractSupabaseUrl,
 } from '../utils/environmentGuard';
 import { resolveDatabaseConfig } from '../config/database';
+import { env } from '../config/env';
 import {
   assertBaselineRepairProjectIdentity,
   buildBaselineRepairSqlPlan,
@@ -86,13 +87,22 @@ function assert(condition: boolean, label: string, detail = ''): void {
 
 async function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
   const saved = new Map<string, string | undefined>();
+  // The `env` module snapshots backend/.env at import time, and every guard
+  // falls back to it when a process variable is unset. Clear both so results do
+  // not depend on the operator's local .env content.
+  const savedEnv = new Map<string, string | undefined>();
   for (const key of MANAGED_KEYS) {
     saved.set(key, process.env[key]);
     delete process.env[key];
+    savedEnv.set(key, (env as any)[key]);
+    (env as any)[key] = '';
   }
   const merged = { ...BASE_ENV, ...overrides };
   for (const [key, value] of Object.entries(merged)) {
-    if (value !== undefined) process.env[key] = value;
+    if (value !== undefined) {
+      process.env[key] = value;
+      (env as any)[key] = value;
+    }
   }
   try {
     return await fn();
@@ -101,6 +111,9 @@ async function withEnv<T>(overrides: Record<string, string | undefined>, fn: () 
       const old = saved.get(key);
       if (old === undefined) delete process.env[key];
       else process.env[key] = old;
+      const oldEnv = savedEnv.get(key);
+      if (oldEnv === undefined) delete (env as any)[key];
+      else (env as any)[key] = oldEnv;
     }
   }
 }

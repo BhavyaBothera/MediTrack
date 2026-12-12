@@ -8,10 +8,15 @@ import { caretakerService } from '../services/caretakerService';
 import { analyticsService } from '../services/analyticsService';
 import { reportService } from '../services/reportService';
 import { prescriptionService } from '../services/prescriptionService';
+import { assertSafeExecutionEnvironment } from '../utils/environmentGuard';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 async function runE2ETestSuite() {
+  // This suite creates auth users and inserts/deletes rows, so it must be
+  // blocked from running against production before the first write.
+  assertSafeExecutionEnvironment('End-to-End Integration Test Suite');
+
   console.log('=================================================================');
   console.log(' MEDITRACK END-TO-END INTEGRATION & SECURITY VERIFICATION SUITE');
   console.log('=================================================================');

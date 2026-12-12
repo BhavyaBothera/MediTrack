@@ -31,6 +31,7 @@ import {
   deactivateRealProviderTripwire,
 } from '../notifications/syntheticTestBoundary';
 import { createMockSupabaseClient } from './helpers/mockSupabaseClient';
+import { env } from '../config/env';
 
 export interface CleanupFixturesParams {
   overdueDispatchIds?: string[];
@@ -1130,10 +1131,16 @@ async function runMigrationSafetyTests() {
   }
 
   // Test 1.14b: Regression 2: Production + missing production ref -> rejected
+  // The `env` module snapshots backend/.env at import time; clear it as well so
+  // the assertion does not depend on the operator's local .env content.
+  const prevEnvProdRef = (env as any).PRODUCTION_PROJECT_REF;
+  const prevEnvSupabaseRef = (env as any).SUPABASE_PROJECT_REF;
   try {
     process.env.NODE_ENV = 'production';
     delete process.env.PRODUCTION_PROJECT_REF;
     delete process.env.SUPABASE_PROJECT_REF;
+    (env as any).PRODUCTION_PROJECT_REF = '';
+    (env as any).SUPABASE_PROJECT_REF = '';
     validateAndExtractSupabaseUrl('https://meditrack-prod-project.supabase.co', {
       policy: 'application'
     });
@@ -1148,6 +1155,8 @@ async function runMigrationSafetyTests() {
     restoreEnv('NODE_ENV', prevEnv);
     restoreEnv('PRODUCTION_PROJECT_REF', prevProdRef);
     restoreEnv('SUPABASE_PROJECT_REF', prevSupabaseRef);
+    (env as any).PRODUCTION_PROJECT_REF = prevEnvProdRef;
+    (env as any).SUPABASE_PROJECT_REF = prevEnvSupabaseRef;
   }
 
   // Test 1.14c: Regression 3: Production + mismatched SUPABASE_PROJECT_REF -> rejected
