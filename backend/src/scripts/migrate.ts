@@ -244,20 +244,99 @@ export function assertNonDestructiveSql(sql: string, filename: string = 'migrati
 }
 
 /**
- * Ensures public.schema_migrations tracking table exists.
+ * Fixed, application-wide PostgreSQL advisory lock key for the migration runner.
+ *
+ * The runner takes the SESSION-level lock `pg_try_advisory_lock(472026, 2)`.
+ * It is deliberately NOT the transaction-level variant:
+ *   - The runner opens a separate transaction per migration file.
+ *   - A transaction-level lock (`pg_advisory_xact_lock`) would be released by the
+ *     COMMIT after each migration file, so a second runner could enter between
+ *     files and interleave DDL.
+ *   - A session-level lock stays held until `pg_advisory_unlock`, session end, or
+ *     connection loss, so it cannot be released prematurely by COMMIT/ROLLBACK.
+ * The key pair (472026, 2) is distinct from baseline ledger repair (472026, 1).
+ */
+export const MIGRATION_ADVISORY_LOCK_KEY1 = 472026;
+export const MIGRATION_ADVISORY_LOCK_KEY2 = 2;
+
+/**
+ * Ledger bootstrap and protection DDL.
+ *
+ * Sent as ONE multi-statement simple query so PostgreSQL applies it in a single
+ * implicit transaction: the ledger is never exposed between CREATE TABLE and the
+ * REVOKE / RLS statements. Re-running this on an existing ledger re-applies the
+ * protection (idempotent).
+ *
+ * - REVOKE ALL FROM PUBLIC removes default PUBLIC privileges.
+ * - anon / authenticated are the Supabase PostgREST roles. They are revoked only
+ *   when the roles exist, so the statement also works on plain PostgreSQL.
+ * - Row level security with ZERO policies is added as defence in depth. The
+ *   migration owner (staging `postgres`) bypasses RLS, so the runner can still
+ *   SELECT / INSERT into the ledger.
+ */
+export const SCHEMA_MIGRATIONS_LEDGER_DDL = `
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS public.schema_migrations (
+  version VARCHAR(50) PRIMARY KEY,
+  name VARCHAR(255) NOT NULL,
+  checksum VARCHAR(64) NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.schema_migrations FROM anon';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'authenticated') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.schema_migrations FROM authenticated';
+  END IF;
+END
+$$;
+
+ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY;
+
+COMMIT;
+`;
+
+/**
+ * Ensures public.schema_migrations exists AND is protected from anon/authenticated
+ * writes, atomically and without a manual post-migration step.
  */
 export async function ensureSchemaMigrationsTable(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<void> {
-  const ddl = `
-    CREATE TABLE IF NOT EXISTS public.schema_migrations (
-      version VARCHAR(50) PRIMARY KEY,
-      name VARCHAR(255) NOT NULL,
-      checksum VARCHAR(64) NOT NULL,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `;
-  await client.query(ddl);
+  await client.query(SCHEMA_MIGRATIONS_LEDGER_DDL);
+}
+
+/**
+ * Tries to acquire the migration runner's session-level advisory lock.
+ * Returns false when another session already holds it.
+ */
+export async function acquireMigrationAdvisoryLock(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<boolean> {
+  const result = await client.query(
+    'SELECT pg_try_advisory_lock($1::int4, $2::int4) AS acquired',
+    [MIGRATION_ADVISORY_LOCK_KEY1, MIGRATION_ADVISORY_LOCK_KEY2]
+  );
+  return result?.rows?.[0]?.acquired === true;
+}
+
+/**
+ * Releases the migration runner's session-level advisory lock.
+ * Must run on the same connection that acquired it.
+ */
+export async function releaseMigrationAdvisoryLock(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<void> {
+  await client.query('SELECT pg_advisory_unlock($1::int4, $2::int4)', [
+    MIGRATION_ADVISORY_LOCK_KEY1,
+    MIGRATION_ADVISORY_LOCK_KEY2,
+  ]);
 }
 
 /**
@@ -288,6 +367,34 @@ export async function getAppliedMigrationVersions(
 export async function runMigrations(
   client: { query: (sql: string, params?: any[]) => Promise<any> },
   migrationsDir: string = path.resolve(__dirname, '../../migrations')
+): Promise<MigrationSummary> {
+  const lockAcquired = await acquireMigrationAdvisoryLock(client);
+  if (!lockAcquired) {
+    throw new Error(
+      `[MIGRATION LOCK BUSY] Another migration or baseline-repair runner holds the MediTrack advisory lock ` +
+        `(${MIGRATION_ADVISORY_LOCK_KEY1}, ${MIGRATION_ADVISORY_LOCK_KEY2}). No migration was applied. Retry after the other runner finishes.`
+    );
+  }
+
+  try {
+    return await runMigrationsWithLockHeld(client, migrationsDir);
+  } finally {
+    try {
+      await releaseMigrationAdvisoryLock(client);
+    } catch (releaseErr: any) {
+      // The lock is also released when the connection closes. Never mask the real error.
+      console.warn(
+        `[MIGRATION LOCK] Explicit advisory lock release failed; the lock will be released when the connection closes: ${sanitizeErrorMessage(
+          releaseErr?.message || String(releaseErr)
+        )}`
+      );
+    }
+  }
+}
+
+async function runMigrationsWithLockHeld(
+  client: { query: (sql: string, params?: any[]) => Promise<any> },
+  migrationsDir: string
 ): Promise<MigrationSummary> {
   await ensureSchemaMigrationsTable(client);
   const appliedMap = await getAppliedMigrationVersions(client);

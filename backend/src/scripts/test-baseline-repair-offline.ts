@@ -300,6 +300,14 @@ class TransactionalMockPgClient {
     const trimmed = sql.trim();
     const upper = trimmed.toUpperCase();
 
+    if (upper.startsWith('SELECT PG_TRY_ADVISORY_LOCK')) {
+      return { rowCount: 1, rows: [{ acquired: true }] };
+    }
+
+    if (upper.startsWith('SELECT PG_ADVISORY_UNLOCK')) {
+      return { rowCount: 1, rows: [{ pg_advisory_unlock: true }] };
+    }
+
     if (upper === 'BEGIN') {
       this.inTransaction = true;
       this.snapshot = {
@@ -489,6 +497,15 @@ class TransactionalMockPgClient {
       return { rowCount: 0, rows: [] };
     }
 
+    // Migration 007 (applied by runMigrations): SECURITY DEFINER hardening of
+    // public.is_caretaker_for_patient. Treat the replace + grant statements as
+    // idempotent no-ops; the live function body is verified elsewhere.
+    if (
+      /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.is_caretaker_for_patient/i.test(executableSql)
+    ) {
+      return { rowCount: 0, rows: [] };
+    }
+
     throw new Error(`Unexpected mock SQL query: ${trimmed}`);
   }
 }
@@ -580,14 +597,18 @@ async function main() {
         // Baseline repair must never mark 006 as applied; the runner applies it afterwards.
         const summary = await runMigrations(client, MIGRATIONS_DIR);
         assert(
-          summary.applied === 1 &&
+          summary.applied === 2 &&
             summary.skipped === 5 &&
-            summary.appliedVersions.join(',') === '006',
-          `expected only 006 applied after repair, got ${JSON.stringify(summary)}`
+            summary.appliedVersions.join(',') === '006,007',
+          `expected only 006 and 007 applied after repair, got ${JSON.stringify(summary)}`
         );
         assert(
           client.state.ledgerRows.get('006')?.name === '006_enable_overdue_dispatches_rls.sql',
           'expected runner to record migration 006'
+        );
+        assert(
+          client.state.ledgerRows.get('007')?.name === '007_security_definer_hardening.sql',
+          'expected runner to record migration 007'
         );
       });
     });

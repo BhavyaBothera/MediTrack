@@ -1655,6 +1655,13 @@ async function runMigrationSafetyTests() {
 
       const trimmed = sql.trim().toUpperCase();
 
+      if (trimmed.startsWith('SELECT PG_TRY_ADVISORY_LOCK')) {
+        return { rowCount: 1, rows: [{ acquired: true }] };
+      }
+      if (trimmed.startsWith('SELECT PG_ADVISORY_UNLOCK')) {
+        return { rowCount: 1, rows: [{ pg_advisory_unlock: true }] };
+      }
+
       if (trimmed.startsWith('BEGIN')) {
         this.inTransaction = true;
         return { rowCount: 0, rows: [] };

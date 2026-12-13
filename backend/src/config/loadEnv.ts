@@ -13,6 +13,8 @@ import dotenv from 'dotenv';
  */
 export const BACKEND_ROOT = path.resolve(__dirname, '../..');
 export const BACKEND_ENV_FILE = path.join(BACKEND_ROOT, '.env');
+/** Dedicated staging environment file. Never the application/production file. */
+export const STAGING_ENV_FILE = path.join(BACKEND_ROOT, '.env.staging');
 
 /**
  * Keys whose stale shell values can silently shadow backend/.env. Only names are
@@ -43,9 +45,50 @@ export interface EnvLoadResult {
   loaded: boolean;
   /** Variable names that existed in process.env with a different value than backend/.env. */
   shadowedKeys: string[];
+  /** True when a dedicated staging env file was loaded with override precedence. */
+  dedicatedStagingFile: boolean;
 }
 
 let cached: EnvLoadResult | null = null;
+
+/**
+ * Selects the environment file for this process.
+ *
+ * Default: backend/.env (application runtime).
+ * Staging: MEDITRACK_ENV_TARGET=staging loads a dedicated staging file
+ * (MEDITRACK_ENV_FILE, default backend/.env.staging) and refuses backend/.env,
+ * so a production environment file can never supply staging values.
+ */
+function resolveEnvFile(): { file: string; dedicated: boolean } {
+  const stagingTarget = (process.env.MEDITRACK_ENV_TARGET || '').trim().toLowerCase() === 'staging';
+  const explicitFile = (process.env.MEDITRACK_ENV_FILE || '').trim();
+
+  if (!stagingTarget && !explicitFile) {
+    return { file: BACKEND_ENV_FILE, dedicated: false };
+  }
+
+  const file = explicitFile
+    ? path.isAbsolute(explicitFile)
+      ? path.normalize(explicitFile)
+      : path.resolve(BACKEND_ROOT, explicitFile)
+    : STAGING_ENV_FILE;
+
+  if (path.resolve(file) === path.resolve(BACKEND_ENV_FILE)) {
+    throw new Error(
+      `[ENVIRONMENT REJECTION] A staging run must load a dedicated staging environment file, not backend/.env. ` +
+        `Copy backend/staging.env.example to backend/.env.staging and fill in the staging values.`
+    );
+  }
+
+  if (!fs.existsSync(file)) {
+    throw new Error(
+      `[ENVIRONMENT REJECTION] Staging environment file not found: ${file}. ` +
+        `Copy backend/staging.env.example to backend/.env.staging and fill in the staging values.`
+    );
+  }
+
+  return { file, dedicated: true };
+}
 
 /**
  * Loads backend/.env exactly once (dotenv does not override variables that are
@@ -60,10 +103,12 @@ export function loadBackendEnv(force = false): EnvLoadResult {
     return cached;
   }
 
+  const { file: envFile, dedicated } = resolveEnvFile();
+
   let fileVars: Record<string, string> = {};
-  if (fs.existsSync(BACKEND_ENV_FILE)) {
+  if (fs.existsSync(envFile)) {
     try {
-      fileVars = dotenv.parse(fs.readFileSync(BACKEND_ENV_FILE));
+      fileVars = dotenv.parse(fs.readFileSync(envFile));
     } catch {
       // Unreadable file is surfaced by dotenv.config below.
     }
@@ -76,19 +121,32 @@ export function loadBackendEnv(force = false): EnvLoadResult {
       process.env[key] !== fileVars[key]
   );
 
-  const result = dotenv.config({ path: BACKEND_ENV_FILE });
+  // A dedicated staging file always wins over inherited shell values so stale
+  // production variables cannot leak into a staging run.
+  const result = dedicated
+    ? dotenv.config({ path: envFile, override: true })
+    : dotenv.config({ path: envFile });
 
   if (shadowedKeys.length > 0) {
     console.warn(
-      `[env] Process environment takes precedence over backend/.env for: ${shadowedKeys.join(', ')}. ` +
-        `Unset stale shell variables if the backend/.env values should be used.`
+      dedicated
+        ? `[env] Dedicated staging file overrides process environment for: ${shadowedKeys.join(', ')}.`
+        : `[env] Process environment takes precedence over backend/.env for: ${shadowedKeys.join(', ')}. ` +
+            `Unset stale shell variables if the backend/.env values should be used.`
+    );
+  }
+
+  if (result.error) {
+    throw new Error(
+      `[ENVIRONMENT REJECTION] Could not load environment file ${envFile}: ${result.error.message}`
     );
   }
 
   cached = {
-    path: BACKEND_ENV_FILE,
-    loaded: !result.error,
+    path: envFile,
+    loaded: true,
     shadowedKeys,
+    dedicatedStagingFile: dedicated,
   };
   return cached;
 }

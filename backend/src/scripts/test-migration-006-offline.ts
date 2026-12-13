@@ -140,6 +140,14 @@ class MigrationRunnerMockPgClient {
     this.queries.push({ sql, params });
     const upper = sql.trim().toUpperCase();
 
+    if (upper.startsWith('SELECT PG_TRY_ADVISORY_LOCK')) {
+      return { rowCount: 1, rows: [{ acquired: true }] };
+    }
+
+    if (upper.startsWith('SELECT PG_ADVISORY_UNLOCK')) {
+      return { rowCount: 1, rows: [{ pg_advisory_unlock: true }] };
+    }
+
     if (
       upper.startsWith('BEGIN') ||
       upper.startsWith('COMMIT') ||
@@ -421,9 +429,17 @@ async function main(): Promise<void> {
       const client = new MigrationRunnerMockPgClient();
       const first = await runMigrations(client, MIGRATIONS_DIR);
 
+      const onDisk = fs.readdirSync(MIGRATIONS_DIR).filter(f => f.endsWith('.sql')).length;
       assert(
-        first.appliedVersions.join(',') === '001,002,003,004,005,006',
-        'runner applies versions in deterministic 001-006 order',
+        first.appliedVersions[0] === '001' &&
+          first.appliedVersions.includes('006') &&
+          first.appliedVersions.length === onDisk,
+        'runner applies versions in deterministic 001+ order (006 precedes 007)',
+        first.appliedVersions.join(',')
+      );
+      assert(
+        first.appliedVersions.indexOf('007') === first.appliedVersions.indexOf('006') + 1,
+        'runner applies 007 immediately after 006',
         first.appliedVersions.join(',')
       );
       assert(
@@ -450,9 +466,9 @@ async function main(): Promise<void> {
       const second = await runMigrations(client, MIGRATIONS_DIR);
       assert(
         second.applied === 0 &&
-          second.skipped === 6 &&
+          second.skipped === onDisk &&
           second.skippedVersions.includes('006'),
-        'rerun applies nothing and skips all 6 versions',
+        `rerun applies nothing and skips all ${onDisk} versions`,
         JSON.stringify(second)
       );
       assert(
