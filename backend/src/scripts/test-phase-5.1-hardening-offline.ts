@@ -33,7 +33,7 @@ import { HISTORICAL_BASELINE_MIGRATIONS } from './baselineRepair';
 
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
 const MIGRATION_007_FILE = '007_security_definer_hardening.sql';
-const MIGRATION_007_SHA256 = '1e1efd2871d57dbc9d3145b331412b3b67e842d24dc5a3e62fa9f42ffbd26806';
+const MIGRATION_007_SHA256 = '6a0e5b6272a3b1499bf3ad2f6da56025c47e09bb871da05013c0e6c51067f47d';
 
 let passed = 0;
 let failed = 0;
@@ -290,12 +290,14 @@ async function main(): Promise<void> {
       '007 changes no table, index or RLS policy'
     );
 
+    // Phase 5.1.1: 007 now adds identity guards, so the body intentionally
+    // differs from 001. 001 stays immutable; parity uses the 007 definition.
     const sql001 = fs.readFileSync(path.join(MIGRATIONS_DIR, '001_initial_schema.sql'), 'utf-8');
     assert(
-      extractFunctionBody(sql001, 'is_caretaker_for_patient') ===
+      extractFunctionBody(sql001, 'is_caretaker_for_patient') !==
         extractFunctionBody(raw, 'is_caretaker_for_patient') &&
         extractFunctionBody(raw, 'is_caretaker_for_patient').length > 0,
-      '007 keeps the function body byte-equivalent to 001'
+      '007 redefines the function body (identity guards added, signature unchanged)'
     );
   }
 

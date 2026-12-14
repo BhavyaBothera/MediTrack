@@ -115,22 +115,24 @@ RETURNS BOOLEAN
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-AS $$ ... same body as 001 ... $$;
+AS $$ ... body with auth.uid() identity guards (Phase 5.1.1) ... $$;
 
 REVOKE ALL ON FUNCTION public.is_caretaker_for_patient(UUID, UUID) FROM PUBLIC;
 -- role-guarded revoke + grant for anon and authenticated
 ```
 
-- The function body is byte-equivalent to 001. Only the security properties change.
+- **Phase 5.1.1 update:** the body is no longer byte-equivalent to 001. It now returns FALSE when
+  `auth.uid()` is NULL and unless `check_caretaker_id = auth.uid()`, so it cannot be used as a
+  relationship oracle. See `docs/phase-5.1.1-migration-security-gaps-report.md`.
 - `SET search_path = public, pg_temp` matches the 004/005 convention and blocks search_path
   hijacking.
 - EXECUTE is revoked from PUBLIC and kept for `anon` and `authenticated`. Both roles evaluate the
   RLS policies. Revoking from `anon` would make policy evaluation fail with
   "permission denied for function" instead of returning no rows, so `anon` is kept on purpose.
   New/unexpected roles no longer inherit access through PUBLIC.
-- Restricting the helper to `auth.uid()` (so a caller cannot probe arbitrary UUID pairs) is a
-  **recommendation**, not implemented. It would change function semantics and needs a separate
-  review.
+- Restricting the helper to `auth.uid()` (so a caller cannot probe arbitrary UUID pairs) was a
+  recommendation in Phase 5.1. **Phase 5.1.1 implements it** in migration 007 with no signature
+  change; all RLS call sites already pass `auth.uid()` as the first argument.
 
 ### 2.4 Migration 003 / 006 RLS
 
@@ -180,7 +182,8 @@ Do not drop any index before step 1 is done on the live staging database.
 | 004 | `239057130ec648118f1aa09665105693d905940400770ba814330c6e841b2323` | same | No |
 | 005 | `ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0` | same | No |
 | 006 | `f1c0c466ae57d5fb4ae33b9d9d336ad346b07018888db0e7e4d93d4cfe9277cb` | same | No |
-| 007 | — (absent) | `1e1efd2871d57dbc9d3145b331412b3b67e842d24dc5a3e62fa9f42ffbd26806` | New |
+| 007 | — (absent) | `1e1efd2871d57dbc9d3145b331412b3b67e842d24dc5a3e62fa9f42ffbd26806` | New (Phase 5.1) |
+| 007 | `1e1efd…d26806` | `6a0e5b6272a3b1499bf3ad2f6da56025c47e09bb871da05013c0e6c51067f47d` | Yes (Phase 5.1.1 identity guards) |
 
 ---
 
@@ -207,7 +210,8 @@ Covered by the new suite:
   `pg_advisory_xact_lock`;
 - busy lock fails with `[MIGRATION LOCK BUSY]` before any write;
 - lock is released and the transaction rolled back when a migration fails;
-- 007 pins `search_path`, keeps the 001 body, revokes PUBLIC and keeps `anon`/`authenticated`;
+- 007 pins `search_path`, revokes PUBLIC and keeps `anon`/`authenticated` (Phase 5.1.1 also adds
+  `auth.uid()` identity guards to the body);
 - migrations 001–006 checksums are unchanged, 007 matches its recorded checksum;
 - no migration drops the duplicate index.
 
@@ -224,14 +228,14 @@ Not verified, because this phase did not connect to a database:
 
 Known, accepted risks:
 
-- `baselineRepair.ts` still creates its ledger without the new REVOKE/RLS statements. It is an
-  operator-only path for an already production-shaped database, is blocked on empty staging, and
-  was out of scope. Recommendation: apply the same DDL there in a later phase.
+- ~~`baselineRepair.ts` creates its ledger without the REVOKE/RLS statements.~~ **Resolved in Phase
+  5.1.1:** baseline repair now applies the shared protection DDL inside its own transaction, for new
+  and existing ledgers.
 - `savepoint`-style nesting is not used. The ledger DDL assumes it is not called inside another
   transaction. The runner is the only caller.
-- The function body still trusts its UUID arguments. A signed-in user can ask whether a given
-  caretaker/patient pair exists. Recommendation: bind the check to `auth.uid()` in a separate
-  migration after a policy review.
+- ~~The function body still trusts its UUID arguments.~~ **Resolved in Phase 5.1.1:** migration 007
+  now binds the check to `auth.uid()` and returns FALSE for anonymous or mismatched callers. The
+  migration checksum changed for that intended edit; see the Phase 5.1.1 report.
 
 ---
 

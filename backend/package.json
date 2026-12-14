@@ -26,6 +26,7 @@
     "test:migration": "ts-node src/scripts/test-migration-safety.ts",
     "test:migration:offline": "ts-node src/scripts/test-migration-safety.ts --offline",
     "test:phase-5.1:offline": "ts-node src/scripts/test-phase-5.1-hardening-offline.ts",
+    "test:phase-5.1.1:offline": "ts-node src/scripts/test-phase-5.1.1-hardening-offline.ts",
     "test:baseline-repair:offline": "ts-node src/scripts/test-baseline-repair-offline.ts",
     "test:rls:offline": "ts-node src/scripts/test-migration-006-offline.ts",
     "test:production-protection:offline": "ts-node src/scripts/test-production-protection-offline.ts",

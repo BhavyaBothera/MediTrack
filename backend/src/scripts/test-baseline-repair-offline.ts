@@ -482,6 +482,15 @@ class TransactionalMockPgClient {
       return { rowCount: this.state.duplicateGroups.length, rows: this.state.duplicateGroups };
     }
 
+    // Ledger protection (Phase 5.1.1). Baseline repair and the runner send this
+    // inside their own transaction, so the mock only records that it ran.
+    if (
+      trimmed.includes('REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC') &&
+      trimmed.includes('ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY')
+    ) {
+      return { rowCount: 0, rows: [] };
+    }
+
     // Migration 006 (applied by runMigrations, never by baseline ledger repair).
     // ENABLE ROW LEVEL SECURITY is idempotent on the real backend.
     const executableSql = trimmed
@@ -584,6 +593,15 @@ async function main() {
         const toRegIdx = client.queries.findIndex(q => q.sql.includes("to_regclass('public.schema_migrations')"));
         const commitIdx = client.queries.findIndex(q => q.sql.trim() === 'COMMIT');
         assert(beginIdx >= 0 && lockIdx > beginIdx && toRegIdx > lockIdx && commitIdx > toRegIdx, 'lock must precede ledger check inside transaction');
+
+        // Phase 5.1.1: the ledger must be protected inside the same transaction.
+        assert(res.protectedLedgerTable === true, 'expected ledger protection to run');
+        const protectIdx = client.queries.findIndex(
+          q =>
+            q.sql.includes('REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC') &&
+            q.sql.includes('ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY')
+        );
+        assert(protectIdx > beginIdx && protectIdx < commitIdx, 'ledger protection must run inside BEGIN ... COMMIT');
 
         const touchedMigrationDdl = client.queries.some(
           q =>
@@ -1094,6 +1112,8 @@ async function main() {
         assert(sql.includes(`SELECT pg_advisory_xact_lock(${BASELINE_ADVISORY_LOCK_KEY1}, ${BASELINE_ADVISORY_LOCK_KEY2});`), 'missing advisory lock');
         assert(sql.includes("current_setting('transaction_read_only') = 'on'"), 'missing read-only SQL check');
         assert(sql.includes('CREATE TABLE IF NOT EXISTS public.schema_migrations'), 'missing ledger DDL');
+        assert(sql.includes('REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC'), 'missing ledger PUBLIC revoke');
+        assert(sql.includes('ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY'), 'missing ledger RLS enable');
         assert(sql.includes('ON CONFLICT (version) DO NOTHING'), 'missing DO NOTHING conflict guard');
         assert(sql.includes('ec88c84028fbb53233c839132a83434a2f440491d7f3944059b80ac1f5e8e8b0'), 'missing 005 SHA-256');
         assert(!sql.includes('ON CONFLICT (version) DO UPDATE'), 'must never overwrite ledger rows');

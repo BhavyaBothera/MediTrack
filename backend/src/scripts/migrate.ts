@@ -260,12 +260,9 @@ export const MIGRATION_ADVISORY_LOCK_KEY1 = 472026;
 export const MIGRATION_ADVISORY_LOCK_KEY2 = 2;
 
 /**
- * Ledger bootstrap and protection DDL.
- *
- * Sent as ONE multi-statement simple query so PostgreSQL applies it in a single
- * implicit transaction: the ledger is never exposed between CREATE TABLE and the
- * REVOKE / RLS statements. Re-running this on an existing ledger re-applies the
- * protection (idempotent).
+ * Ledger protection DDL. It has NO BEGIN / COMMIT, so callers can run it inside
+ * their own transaction (runner bootstrap, baseline ledger repair).
+ * Running it again on an existing ledger re-applies the protection (idempotent).
  *
  * - REVOKE ALL FROM PUBLIC removes default PUBLIC privileges.
  * - anon / authenticated are the Supabase PostgREST roles. They are revoked only
@@ -274,16 +271,7 @@ export const MIGRATION_ADVISORY_LOCK_KEY2 = 2;
  *   migration owner (staging `postgres`) bypasses RLS, so the runner can still
  *   SELECT / INSERT into the ledger.
  */
-export const SCHEMA_MIGRATIONS_LEDGER_DDL = `
-BEGIN;
-
-CREATE TABLE IF NOT EXISTS public.schema_migrations (
-  version VARCHAR(50) PRIMARY KEY,
-  name VARCHAR(255) NOT NULL,
-  checksum VARCHAR(64) NOT NULL,
-  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
+export const SCHEMA_MIGRATIONS_PROTECTION_DDL = `
 REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC;
 
 DO $$
@@ -298,9 +286,40 @@ END
 $$;
 
 ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY;
+`;
 
+/**
+ * Full ledger bootstrap: create (if absent) + protection in ONE transaction.
+ *
+ * Sent as ONE multi-statement simple query so PostgreSQL applies it in a single
+ * implicit transaction: the ledger is never exposed between CREATE TABLE and the
+ * REVOKE / RLS statements. The protection block is shared with baseline ledger
+ * repair.
+ */
+export const SCHEMA_MIGRATIONS_LEDGER_DDL = `
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS public.schema_migrations (
+  version VARCHAR(50) PRIMARY KEY,
+  name VARCHAR(255) NOT NULL,
+  checksum VARCHAR(64) NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+${SCHEMA_MIGRATIONS_PROTECTION_DDL}
 COMMIT;
 `;
+
+/**
+ * Re-applies the ledger protection on an existing ledger.
+ * Safe inside an already-open transaction (no BEGIN / COMMIT here).
+ * The owner (staging `postgres`) bypasses RLS with zero policies, so the
+ * runner and baseline repair can still read and write the ledger.
+ */
+export async function protectSchemaMigrationsTable(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<void> {
+  await client.query(SCHEMA_MIGRATIONS_PROTECTION_DDL);
+}
 
 /**
  * Ensures public.schema_migrations exists AND is protected from anon/authenticated
@@ -517,6 +536,9 @@ export async function run(): Promise<void> {
       console.log('6. Run backend/migrations/004_overdue_dispatch_atomic_fencing.sql');
       console.log('7. Run backend/migrations/005_notification_creation_idempotency.sql');
       console.log('8. Run backend/migrations/006_enable_overdue_dispatches_rls.sql');
+      console.log('9. Run backend/migrations/007_security_definer_hardening.sql');
+      console.log('Run the files in this exact numeric order. Do not skip migration 007: it hardens');
+      console.log('public.is_caretaker_for_patient, which the RLS policies call.');
       console.log('======================================================\n');
       throw new Error(`[CONFIGURATION ERROR] Migration aborted: ${err.message}`);
     }

@@ -18,6 +18,8 @@ import {
   formatMigration005PreflightError,
   Migration005PreflightReport,
   sanitizeErrorMessage,
+  protectSchemaMigrationsTable,
+  SCHEMA_MIGRATIONS_PROTECTION_DDL,
 } from './migrate';
 import {
   EXPECTED_COLUMN_COMMENTS,
@@ -72,6 +74,18 @@ export interface HistoricalBaselineSpec {
   file: string;
   expectedSha256: string;
 }
+
+/**
+ * Forward hardening migration that redefines public.is_caretaker_for_patient.
+ * Baseline parity must compare the live function against THIS definition, not
+ * the historical 001 definition, otherwise a hardened database looks modified.
+ * 001-006 stay byte-for-byte immutable; this file is pinned by its own checksum.
+ */
+export const SECURITY_DEFINER_HARDENING_MIGRATION = {
+  version: '007',
+  file: '007_security_definer_hardening.sql',
+  expectedSha256: '6a0e5b6272a3b1499bf3ad2f6da56025c47e09bb871da05013c0e6c51067f47d',
+} as const;
 
 export const HISTORICAL_BASELINE_MIGRATIONS: readonly HistoricalBaselineSpec[] = [
   {
@@ -211,6 +225,7 @@ export interface BaselineRepairExecutionResult {
   executed: boolean;
   advisoryLockAcquired: boolean;
   createdLedgerTable: boolean;
+  protectedLedgerTable: boolean;
   insertedVersions: string[];
   skippedExistingVersions: string[];
   rolledBack: boolean;
@@ -290,10 +305,31 @@ export function validateLocalBaselineMigrations(
     contentsByVersion.set(spec.version, content);
   }
 
+  // The live is_caretaker_for_patient definition comes from migration 007 when
+  // it is present (SECURITY DEFINER hardening). Fall back to 001 only when the
+  // hardening file does not exist, so a missing file is never silently ignored.
+  const hardeningPath = path.join(migrationsDir, SECURITY_DEFINER_HARDENING_MIGRATION.file);
+  let hardeningSql = '';
+  if (fs.existsSync(hardeningPath)) {
+    hardeningSql = fs.readFileSync(hardeningPath, 'utf-8');
+    assertNonDestructiveSql(hardeningSql, SECURITY_DEFINER_HARDENING_MIGRATION.file);
+    const hardeningSha = crypto
+      .createHash('sha256')
+      .update(hardeningSql, 'utf-8')
+      .digest('hex')
+      .toLowerCase();
+    if (hardeningSha !== SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256) {
+      throw new Error(
+        `[BASELINE CHECKSUM MISMATCH] Local migration ${SECURITY_DEFINER_HARDENING_MIGRATION.file} SHA-256 (${hardeningSha}) ` +
+          `does not match the pinned SECURITY DEFINER hardening checksum (${SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256}).`
+      );
+    }
+  }
+
   const expectedFunctionBodies = new Map<string, string>();
   const fnSources: Array<[string, string]> = [
     ['update_updated_at_column', contentsByVersion.get('001') || ''],
-    ['is_caretaker_for_patient', contentsByVersion.get('001') || ''],
+    ['is_caretaker_for_patient', hardeningSql || contentsByVersion.get('001') || ''],
     ['fenced_update_overdue_dispatch', contentsByVersion.get('004') || ''],
     ['create_or_get_idempotent_notification', contentsByVersion.get('005') || ''],
     ['claim_or_create_in_app_delivery', contentsByVersion.get('005') || ''],
@@ -1123,6 +1159,10 @@ export function buildBaselineRepairSqlPlan(
     `  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
     `);`,
     ``,
+    `-- 3b. Protect the ledger inside the SAME transaction: no PUBLIC / anon / authenticated`,
+    `-- table privileges, and RLS enabled with zero policies. The owner still bypasses RLS.`,
+    ...SCHEMA_MIGRATIONS_PROTECTION_DDL.trim().split('\n'),
+    ``,
     `-- 4. Insert exact historical SHA-256 checksums without overwriting existing rows`,
     `INSERT INTO public.schema_migrations (version, name, checksum, applied_at)`,
     `VALUES`,
@@ -1197,6 +1237,12 @@ export async function executeBaselineRepair(
       createdLedgerTable = true;
     }
 
+    // Protect the ledger in the SAME transaction, whether it was just created
+    // or already existed. Zero RLS policies block anon / authenticated access; the
+    // migration owner (staging postgres) bypasses RLS and keeps using the ledger.
+    await protectSchemaMigrationsTable(client);
+    const protectedLedgerTable = true;
+
     const insertedVersions: string[] = [];
     for (const item of preflight.ledgerState.versionsToInsert) {
       const ins = await client.query(
@@ -1233,6 +1279,7 @@ export async function executeBaselineRepair(
       executed: true,
       advisoryLockAcquired,
       createdLedgerTable,
+      protectedLedgerTable,
       insertedVersions,
       skippedExistingVersions: preflight.ledgerState.alreadyRecordedVersions,
       rolledBack: false,
@@ -1279,7 +1326,7 @@ export async function runBaselineRepairCli(): Promise<void> {
     const res = await executeBaselineRepair(client, { confirmExecute: true });
     console.log(
       `✓ Baseline repair committed cleanly (advisoryLock=${res.advisoryLockAcquired}, ` +
-        `createdTable=${res.createdLedgerTable}, ` +
+        `createdTable=${res.createdLedgerTable}, protectedTable=${res.protectedLedgerTable}, ` +
         `inserted=[${res.insertedVersions.join(',')}], skipped=[${res.skippedExistingVersions.join(',')}], ` +
         `parity=${JSON.stringify(res.preflight.checkedCounts)}, ` +
         `txReadOnly=${res.preflight.transactionState.transactionReadOnly}, ` +
