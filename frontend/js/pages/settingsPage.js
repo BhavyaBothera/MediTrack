@@ -49,7 +49,7 @@ export const settingsPage = {
             </div>
             <span class="form-hint" style="margin-bottom:16px;">Critical overdue alerts bypass quiet hours for safety.</span>
 
-            <button type="submit" class="btn btn-primary btn-sm">Save Notification Preferences</button>
+            <button type="submit" id="btn-save-settings-pref" class="btn btn-primary btn-sm">Save Notification Preferences</button>
           </form>
         </div>
 
@@ -59,7 +59,7 @@ export const settingsPage = {
               <h3 class="surface-card-title">${icon(isDark ? 'moon' : 'sun', 16)} Appearance</h3>
             </div>
             <p style="font-size:13px; color:var(--text-secondary); margin-bottom:14px;">Switch between light and dark clinical themes.</p>
-            <button type="button" id="btn-settings-theme" class="btn btn-secondary btn-sm">Toggle Theme</button>
+            <button type="button" id="btn-settings-theme" class="btn btn-secondary btn-sm">${isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</button>
           </div>
 
           <div class="surface-card">
@@ -79,10 +79,17 @@ export const settingsPage = {
   },
 
   async init() {
-    document.getElementById('btn-settings-theme')?.addEventListener('click', () => window.app.toggleTheme());
+    const themeBtn = document.getElementById('btn-settings-theme');
+    themeBtn?.addEventListener('click', () => {
+      window.app.toggleTheme();
+      const darkNow = document.documentElement.getAttribute('data-theme') === 'dark';
+      themeBtn.textContent = darkNow ? 'Switch to Light Mode' : 'Switch to Dark Mode';
+    });
 
     document.getElementById('settings-pref-form')?.addEventListener('submit', async e => {
       e.preventDefault();
+      const saveBtn = document.getElementById('btn-save-settings-pref');
+      if (saveBtn) saveBtn.disabled = true;
       try {
         await api.put('/notifications/preferences', {
           in_app_enabled: true,
@@ -96,6 +103,8 @@ export const settingsPage = {
         window.app.showToast('Preferences saved.', 'success');
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
       }
     });
 
@@ -120,8 +129,8 @@ export const settingsPage = {
           </div>
         `;
       }).join('');
-    } catch {
-      slot.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">Unable to check provider status.</div>`;
+    } catch (err) {
+      slot.innerHTML = `<div style="color:var(--status-missed-text); font-size:13px;">Unable to check provider status: ${escapeHtml(err.message)}</div>`;
     }
   },
 

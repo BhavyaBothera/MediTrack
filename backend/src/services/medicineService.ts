@@ -1,5 +1,4 @@
 import { supabaseAdmin } from '../config/supabase';
-import { inventoryService } from './inventoryService';
 import { scheduleService } from './scheduleService';
 import { Medicine, MedicineType, FoodTiming, Frequency } from '../types';
 
@@ -13,6 +12,7 @@ export interface CreateMedicineDTO {
   food_timing: FoodTiming;
   start_date?: string;
   end_date?: string | null;
+  doctor_id?: string | null;
   prescribing_doctor_name?: string | null;
   prescription_reference?: string | null;
   prescription_id?: string | null;
@@ -27,28 +27,44 @@ export interface CreateMedicineDTO {
   }>;
 }
 
-export class MedicineService {
-  private async verifyPrescriptionOwnership(prescriptionId: string, patientId: string): Promise<void> {
-    const { data: pres, error } = await supabaseAdmin
-      .from('prescriptions')
-      .select('id, patient_id, status')
-      .eq('id', prescriptionId)
-      .maybeSingle();
-
-    if (error || !pres || pres.patient_id !== patientId) {
-      const err: any = new Error('Referenced prescription was not found for this patient.');
-      err.statusCode = 400;
-      throw err;
-    }
-    if (pres.status === 'revoked') {
-      const err: any = new Error('Cannot link a medicine to a revoked prescription.');
-      err.statusCode = 400;
-      throw err;
-    }
+function mapMedicineRpcError(error: any, rpcName: string): Error {
+  const msg = String(error?.message || 'Database RPC failed');
+  const err: any = new Error(msg);
+  if (error?.code === 'PGRST202' || msg.includes(rpcName)) {
+    err.message = `Transactional medicine RPC "${rpcName}" is unavailable until migration 010 is applied.`;
+    err.statusCode = 503;
+    return err;
   }
+  if (error?.code === '42501') {
+    err.statusCode = 403;
+    return err;
+  }
+  if (error?.code === 'P0002') {
+    err.statusCode = 404;
+    return err;
+  }
+  if (error?.code === '22023') {
+    err.statusCode = 400;
+    return err;
+  }
+  err.statusCode = 500;
+  return err;
+}
 
+function normalizeSchedulesForRpc(schedules: CreateMedicineDTO['schedules'] | undefined) {
+  if (!Array.isArray(schedules)) return [];
+  return schedules.map(s => ({
+    scheduled_time: s.scheduled_time.length === 5 ? `${s.scheduled_time}:00` : s.scheduled_time,
+    dose_quantity: s.dose_quantity,
+    days_of_week: Array.isArray(s.days_of_week) && s.days_of_week.length > 0 ? s.days_of_week : [1, 2, 3, 4, 5, 6, 7],
+    grace_period_minutes: s.grace_period_minutes ?? 30,
+  }));
+}
+
+export class MedicineService {
   /**
-   * Add a new medicine with schedules and inventory
+   * Atomically creates a medicine, its schedules, initial inventory, and audit entry
+   * via `create_medicine_atomic` (migration 010). Fails closed if the RPC is unavailable.
    */
   async createMedicine(patientId: string, data: CreateMedicineDTO, performedBy: string): Promise<Medicine> {
     const startDate = data.start_date || new Date().toISOString().split('T')[0];
@@ -58,91 +74,48 @@ export class MedicineService {
       throw err;
     }
 
-    if (data.prescription_id) {
-      await this.verifyPrescriptionOwnership(data.prescription_id, patientId);
-    }
-
-    const insertPayload: Record<string, unknown> = {
-      patient_id: patientId,
+    const medicinePayload: Record<string, unknown> = {
       name: data.name,
-      brand_name: data.brand_name || null,
+      brand_name: data.brand_name ?? null,
       medicine_type: data.medicine_type || 'tablet',
       prescribed_dosage: data.prescribed_dosage,
       units_per_intake: data.units_per_intake ?? 1,
       frequency: data.frequency || 'once_daily',
       food_timing: data.food_timing || 'after_food',
       start_date: startDate,
-      end_date: data.end_date || null,
-      prescribing_doctor_name: data.prescribing_doctor_name || null,
-      prescription_reference: data.prescription_reference || null,
-      additional_instructions: data.additional_instructions || null,
-      status: 'active',
+      end_date: data.end_date ?? null,
+      doctor_id: data.doctor_id ?? null,
+      prescribing_doctor_name: data.prescribing_doctor_name ?? null,
+      prescription_reference: data.prescription_reference ?? null,
+      prescription_id: data.prescription_id ?? null,
+      additional_instructions: data.additional_instructions ?? null,
     };
-    if (data.prescription_id) {
-      insertPayload.prescription_id = data.prescription_id;
+
+    const schedulesPayload = normalizeSchedulesForRpc(data.schedules);
+
+    const { data: med, error: rpcError } = await supabaseAdmin.rpc('create_medicine_atomic', {
+      p_patient_id: patientId,
+      p_performed_by: performedBy,
+      p_medicine: medicinePayload,
+      p_schedules: schedulesPayload,
+      p_initial_stock: data.initial_stock ?? 0,
+      p_low_stock_threshold: data.low_stock_threshold ?? 10,
+    });
+
+    if (rpcError || !med) {
+      throw mapMedicineRpcError(rpcError || new Error('No medicine row returned'), 'create_medicine_atomic');
     }
 
-    // 1. Insert medicine record
-    const { data: med, error: medError } = await supabaseAdmin
-      .from('medicines')
-      .insert(insertPayload)
-      .select('*')
-      .single();
+    const createdMed = (Array.isArray(med) ? med[0] : med) as Medicine;
 
-    if (medError || !med) {
-      throw new Error(`Failed to create medicine: ${medError?.message}`);
-    }
-
-    // 2. Insert schedules (cleanly fail & keep consistent)
-    if (data.schedules && data.schedules.length > 0) {
-      const scheduleRows = data.schedules.map(s => {
-        const time = s.scheduled_time.length === 5 ? `${s.scheduled_time}:00` : s.scheduled_time;
-        return {
-          medicine_id: med.id,
-          patient_id: patientId,
-          scheduled_time: time,
-          dose_quantity: s.dose_quantity ?? data.units_per_intake ?? 1,
-          days_of_week: s.days_of_week || [1, 2, 3, 4, 5, 6, 7],
-          reminder_lead_minutes: 0,
-          follow_up_reminder_minutes: 15,
-          grace_period_minutes: s.grace_period_minutes ?? 30,
-          is_active: true,
-        };
-      });
-
-      const { error: schedInsertErr } = await supabaseAdmin.from('medication_schedules').insert(scheduleRows);
-      if (schedInsertErr) {
-        await supabaseAdmin.from('medicines').delete().eq('id', med.id);
-        throw new Error(`Failed to save medication schedules: ${schedInsertErr.message}`);
-      }
-
+    if (schedulesPayload.length > 0) {
+      // Dose generation is idempotent and also runs on schedule reads and daily cron.
       await scheduleService.generateDailyDoses(patientId).catch(err => {
         console.warn('[MedicineService] Warning generating today doses for new medicine:', err.message);
       });
     }
 
-    // 3. Initialize inventory
-    await inventoryService.getOrCreateInventory(
-      med.id,
-      patientId,
-      data.initial_stock ?? 0,
-      data.low_stock_threshold ?? 10,
-      med.medicine_type === 'syrup' ? 'ml' : 'tablets'
-    );
-
-    // 4. Audit log
-    const { error: auditErr } = await supabaseAdmin.from('audit_logs').insert({
-      user_id: performedBy,
-      action: 'create_medicine',
-      entity_type: 'medicine',
-      entity_id: med.id,
-      new_values: { name: med.name, prescribed_dosage: med.prescribed_dosage, status: med.status },
-    });
-    if (auditErr) {
-      console.warn('[MedicineService] Audit log insert warning:', auditErr.message);
-    }
-
-    return med;
+    return createdMed;
   }
 
   /**
@@ -153,6 +126,7 @@ export class MedicineService {
       .from('medicines')
       .select(`
         *,
+        doctors (id, name, specialization, clinic_hospital, phone),
         medication_schedules (*),
         medicine_inventory (*)
       `)
@@ -183,6 +157,7 @@ export class MedicineService {
       .from('medicines')
       .select(`
         *,
+        doctors (id, name, specialization, clinic_hospital, phone),
         medication_schedules (*),
         medicine_inventory (*)
       `)
@@ -198,125 +173,57 @@ export class MedicineService {
   }
 
   /**
-   * Update existing medicine and safely replace active schedules only after new inserts succeed.
+   * Atomically update a medicine and optionally replace active schedules (soft-deactivating
+   * old schedules so historical scheduled_doses remain intact) via
+   * `update_medicine_with_schedules_atomic` (migration 010).
    */
   async updateMedicine(medicineId: string, data: Partial<CreateMedicineDTO>, performedBy: string): Promise<Medicine> {
-    const { data: existing } = await supabaseAdmin
-      .from('medicines')
-      .select('*')
-      .eq('id', medicineId)
-      .maybeSingle();
+    const updatesPayload: Record<string, unknown> = {};
+    if (data.name !== undefined) updatesPayload.name = data.name;
+    if (data.brand_name !== undefined) updatesPayload.brand_name = data.brand_name;
+    if (data.medicine_type !== undefined) updatesPayload.medicine_type = data.medicine_type;
+    if (data.prescribed_dosage !== undefined) updatesPayload.prescribed_dosage = data.prescribed_dosage;
+    if (data.units_per_intake !== undefined) updatesPayload.units_per_intake = data.units_per_intake;
+    if (data.frequency !== undefined) updatesPayload.frequency = data.frequency;
+    if (data.food_timing !== undefined) updatesPayload.food_timing = data.food_timing;
+    if (data.start_date !== undefined) updatesPayload.start_date = data.start_date;
+    if (data.end_date !== undefined) updatesPayload.end_date = data.end_date;
+    if (data.doctor_id !== undefined) updatesPayload.doctor_id = data.doctor_id;
+    if (data.prescribing_doctor_name !== undefined) updatesPayload.prescribing_doctor_name = data.prescribing_doctor_name;
+    if (data.prescription_reference !== undefined) updatesPayload.prescription_reference = data.prescription_reference;
+    if (data.prescription_id !== undefined) updatesPayload.prescription_id = data.prescription_id;
+    if (data.additional_instructions !== undefined) updatesPayload.additional_instructions = data.additional_instructions;
 
-    if (!existing) {
-      const err: any = new Error('Medicine not found');
-      err.statusCode = 404;
-      throw err;
-    }
+    const replaceSchedules = Array.isArray(data.schedules);
+    const schedulesPayload = replaceSchedules ? normalizeSchedulesForRpc(data.schedules) : [];
 
-    const nextStart = data.start_date ?? existing.start_date;
-    const nextEnd = data.end_date === undefined ? existing.end_date : data.end_date;
-    if (nextEnd && nextStart && nextEnd < nextStart) {
-      const err: any = new Error('End date cannot be earlier than start date.');
-      err.statusCode = 400;
-      throw err;
-    }
-
-    if (data.prescription_id) {
-      await this.verifyPrescriptionOwnership(data.prescription_id, existing.patient_id);
-    }
-
-    const updateFields: Record<string, unknown> = {};
-    if (data.name !== undefined) updateFields.name = data.name;
-    if (data.brand_name !== undefined) updateFields.brand_name = data.brand_name;
-    if (data.medicine_type !== undefined) updateFields.medicine_type = data.medicine_type;
-    if (data.prescribed_dosage !== undefined) updateFields.prescribed_dosage = data.prescribed_dosage;
-    if (data.units_per_intake !== undefined) updateFields.units_per_intake = data.units_per_intake;
-    if (data.frequency !== undefined) updateFields.frequency = data.frequency;
-    if (data.food_timing !== undefined) updateFields.food_timing = data.food_timing;
-    if (data.start_date !== undefined) updateFields.start_date = data.start_date;
-    if (data.end_date !== undefined) updateFields.end_date = data.end_date;
-    if (data.prescribing_doctor_name !== undefined) updateFields.prescribing_doctor_name = data.prescribing_doctor_name;
-    if (data.prescription_reference !== undefined) updateFields.prescription_reference = data.prescription_reference;
-    if (data.prescription_id !== undefined) updateFields.prescription_id = data.prescription_id;
-    if (data.additional_instructions !== undefined) updateFields.additional_instructions = data.additional_instructions;
-
-    const { data: updated, error } = await supabaseAdmin
-      .from('medicines')
-      .update(updateFields)
-      .eq('id', medicineId)
-      .select('*')
-      .single();
-
-    if (error || !updated) throw new Error(`Failed to update medicine: ${error?.message}`);
-
-    if (data.schedules) {
-      const { data: oldSchedules } = await supabaseAdmin
-        .from('medication_schedules')
-        .select('id')
-        .eq('medicine_id', medicineId)
-        .eq('is_active', true);
-
-      const oldIds = (oldSchedules || []).map((s: any) => s.id);
-
-      // Insert new schedules first so existing active schedules are never orphaned on error
-      let insertedIds: string[] = [];
-      if (data.schedules.length > 0) {
-        const newSchedules = data.schedules.map(s => {
-          const time = s.scheduled_time.length === 5 ? `${s.scheduled_time}:00` : s.scheduled_time;
-          return {
-            medicine_id: medicineId,
-            patient_id: existing.patient_id,
-            scheduled_time: time,
-            dose_quantity: s.dose_quantity ?? updated.units_per_intake ?? 1,
-            days_of_week: s.days_of_week || [1, 2, 3, 4, 5, 6, 7],
-            reminder_lead_minutes: 0,
-            follow_up_reminder_minutes: 15,
-            grace_period_minutes: s.grace_period_minutes ?? 30,
-            is_active: true,
-          };
-        });
-
-        const { data: inserted, error: insertErr } = await supabaseAdmin
-          .from('medication_schedules')
-          .insert(newSchedules)
-          .select('id');
-
-        if (insertErr) {
-          throw new Error(`Failed to update schedules: ${insertErr.message}`);
-        }
-        insertedIds = (inserted || []).map((s: any) => s.id);
+    const { data: updated, error: rpcError } = await supabaseAdmin.rpc(
+      'update_medicine_with_schedules_atomic',
+      {
+        p_medicine_id: medicineId,
+        p_performed_by: performedBy,
+        p_updates: updatesPayload,
+        p_replace_schedules: replaceSchedules,
+        p_schedules: schedulesPayload,
       }
+    );
 
-      if (oldIds.length > 0) {
-        const { error: deactErr } = await supabaseAdmin
-          .from('medication_schedules')
-          .update({ is_active: false })
-          .in('id', oldIds);
+    if (rpcError || !updated) {
+      throw mapMedicineRpcError(
+        rpcError || new Error('No updated medicine row returned'),
+        'update_medicine_with_schedules_atomic'
+      );
+    }
 
-        if (deactErr && insertedIds.length > 0) {
-          await supabaseAdmin.from('medication_schedules').delete().in('id', insertedIds);
-          throw new Error(`Failed to deactivate old schedules: ${deactErr.message}`);
-        }
-      }
+    const updatedMed = (Array.isArray(updated) ? updated[0] : updated) as Medicine;
 
-      await scheduleService.generateDailyDoses(existing.patient_id).catch(err => {
+    if (replaceSchedules) {
+      await scheduleService.generateDailyDoses(updatedMed.patient_id).catch(err => {
         console.warn('[MedicineService] Warning syncing today doses on update:', err.message);
       });
     }
 
-    const { error: auditErr } = await supabaseAdmin.from('audit_logs').insert({
-      user_id: performedBy,
-      action: 'update_medicine',
-      entity_type: 'medicine',
-      entity_id: medicineId,
-      old_values: { name: existing.name, prescribed_dosage: existing.prescribed_dosage, status: existing.status },
-      new_values: { name: updated.name, prescribed_dosage: updated.prescribed_dosage, status: updated.status },
-    });
-    if (auditErr) {
-      console.warn('[MedicineService] Audit log insert warning:', auditErr.message);
-    }
-
-    return updated;
+    return updatedMed;
   }
 
   /**

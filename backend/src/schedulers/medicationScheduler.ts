@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import cron from 'node-cron';
+import cron, { ScheduledTask } from 'node-cron';
 import { supabaseAdmin } from '../config/supabase';
 import { scheduleService, ScheduleService } from '../services/scheduleService';
 import { notificationManager, NotificationManager, PublicNotifyUserParams } from '../notifications/notificationManager';
@@ -31,6 +31,9 @@ export class MedicationScheduler {
   private outbox: NotificationOutbox;
   private schedulerWorkerId: string;
   private overdueStallTimeoutMs: number;
+  private scheduledTasks: ScheduledTask[] = [];
+  private startupTimer: NodeJS.Timeout | null = null;
+  private started = false;
 
   constructor(deps?: {
     client?: any;
@@ -54,10 +57,15 @@ export class MedicationScheduler {
   }
 
   public start(): void {
+    if (this.started) {
+      console.log('[MedicationScheduler] Already started; ignoring duplicate start() call.');
+      return;
+    }
+    this.started = true;
     console.log('[MedicationScheduler] Initializing background medication cron jobs...');
 
     // 1. Daily dose generation job: runs every night at 00:05 (and also on startup)
-    cron.schedule('5 0 * * *', async () => {
+    const dailyTask = cron.schedule('5 0 * * *', async () => {
       console.log('[Scheduler] Running daily dose generation job...');
       try {
         await this.schedService.generateDailyDosesForAllPatients();
@@ -67,7 +75,7 @@ export class MedicationScheduler {
     });
 
     // 2. Monitoring & Alert Engine: runs every 1 minute
-    cron.schedule('* * * * *', async () => {
+    const monitoringTask = cron.schedule('* * * * *', async () => {
       if (this.isRunning) return; // Prevent overlapping runs
       this.isRunning = true;
 
@@ -78,7 +86,7 @@ export class MedicationScheduler {
         // Step B: Process pending / retrying / released outbox deliveries
         await this.outbox.processPending(this.notifier.getAllProviders());
 
-        // Step C: Execute medication schedule checks
+        // Step C: Execute medication schedule checks (never auto-marks doses as taken)
         await this.processMedicationChecks();
       } catch (err: any) {
         console.error('[MedicationScheduler] Error in monitoring cycle:', err.message);
@@ -87,13 +95,36 @@ export class MedicationScheduler {
       }
     });
 
+    this.scheduledTasks = [dailyTask, monitoringTask];
+
     // Also run immediate check on startup
-    setTimeout(() => {
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
       this.schedService.generateDailyDosesForAllPatients().catch(e => console.error('[Init Sched]', e.message));
       this.processMedicationChecks().catch(e => console.error('[Init Check]', e.message));
     }, 3000);
+    if (typeof this.startupTimer.unref === 'function') {
+      this.startupTimer.unref();
+    }
 
     console.log('✓ [MedicationScheduler] Active and running independently of browser.');
+  }
+
+  public stop(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
+    for (const task of this.scheduledTasks) {
+      try {
+        task.stop();
+      } catch (err: any) {
+        console.warn('[MedicationScheduler] Error stopping cron task:', err?.message || err);
+      }
+    }
+    this.scheduledTasks = [];
+    this.started = false;
+    console.log('[MedicationScheduler] Background cron jobs stopped.');
   }
 
   /**

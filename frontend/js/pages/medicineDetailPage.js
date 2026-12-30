@@ -57,6 +57,7 @@ export const medicineDetailPage = {
       if (actionsEl) {
         actionsEl.innerHTML = m.status !== 'discontinued'
           ? `
+            <button type="button" id="btn-detail-edit" class="btn btn-outline btn-sm">${icon('edit', 14)} Edit</button>
             <a href="#inventory" class="btn btn-secondary btn-sm">${icon('package', 14)} Adjust Stock</a>
             <button type="button" id="btn-detail-discontinue" class="btn btn-danger btn-sm">Discontinue</button>
           `
@@ -97,7 +98,8 @@ export const medicineDetailPage = {
             </div>
             <div style="display:grid; gap:10px; font-size:13.5px;">
               <div><strong>Dosage:</strong> ${escapeHtml(m.prescribed_dosage)}</div>
-              <div><strong>Prescribing Doctor:</strong> ${escapeHtml(m.prescribing_doctor_name || 'Not recorded')}</div>
+              <div><strong>Prescribing Doctor:</strong> ${escapeHtml(m.doctors?.name || m.prescribing_doctor_name || 'Not recorded')}${m.doctors?.specialization ? ` (${escapeHtml(m.doctors.specialization)})` : ''}</div>
+              ${m.doctors?.clinic_hospital || m.doctors?.phone ? `<div style="font-size:12.5px; color:var(--text-muted);">${escapeHtml([m.doctors?.clinic_hospital, m.doctors?.phone].filter(Boolean).join(' • '))}</div>` : ''}
               <div><strong>Prescription Reference:</strong> ${escapeHtml(m.prescription_reference || 'Not recorded')}</div>
               <div><strong>Instructions:</strong> ${escapeHtml(m.additional_instructions || 'No additional instructions recorded')}</div>
               ${m.discontinuation_reason ? `<div style="color:var(--status-missed-text);"><strong>Discontinuation Reason:</strong> ${escapeHtml(m.discontinuation_reason)}</div>` : ''}
@@ -156,6 +158,11 @@ export const medicineDetailPage = {
             `}
         </div>
       `;
+
+      document.getElementById('btn-detail-edit')?.addEventListener('click', () => {
+        sessionStorage.setItem('meditrack_edit_med', m.id);
+        window.location.hash = '#medicines';
+      });
 
       document.getElementById('btn-detail-discontinue')?.addEventListener('click', async () => {
         const resPrompt = await openPromptModal({

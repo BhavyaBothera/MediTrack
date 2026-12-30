@@ -18,6 +18,7 @@ const NAV_GROUPS = [
       { page: 'medicines', label: 'Medicines', icon: 'pill' },
       { page: 'inventory', label: 'Inventory', icon: 'package' },
       { page: 'prescriptions', label: 'Prescriptions', icon: 'fileText' },
+      { page: 'doctors', label: 'Doctors', icon: 'stethoscope' },
     ],
   },
   {
@@ -65,14 +66,27 @@ class App {
     const sidebar = document.getElementById('main-sidebar');
     const backdrop = document.getElementById('sidebar-backdrop');
 
-    menuBtn?.addEventListener('click', () => {
-      sidebar?.classList.toggle('mobile-open');
-      backdrop?.classList.toggle('active');
-    });
-
-    backdrop?.addEventListener('click', () => {
+    const closeMobileMenu = () => {
       sidebar?.classList.remove('mobile-open');
       backdrop?.classList.remove('active');
+      menuBtn?.setAttribute('aria-expanded', 'false');
+    };
+
+    menuBtn?.addEventListener('click', () => {
+      const isOpen = sidebar?.classList.toggle('mobile-open');
+      backdrop?.classList.toggle('active', Boolean(isOpen));
+      menuBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+
+    backdrop?.addEventListener('click', closeMobileMenu);
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        closeMobileMenu();
+        document.querySelectorAll('.modal-backdrop.active').forEach(m => {
+          if (m.id) m.classList.remove('active');
+        });
+      }
     });
   }
 

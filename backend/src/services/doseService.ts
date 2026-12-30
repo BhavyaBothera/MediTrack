@@ -87,115 +87,122 @@ export class DoseService {
   }
 
   /**
-   * Mark dose as Taken.
-   * 1. Idempotency check: if already taken, return immediately.
-   * 2. Update dose record in Supabase.
-   * 3. Record confirmation timestamp.
-   * 4. Deduct inventory exactly once.
-   * 5. Record medication audit log.
-   * 6. Notify caretakers if overdue alert was previously sent.
+   * Mark dose as Taken atomically via `confirm_dose_atomic` (migration 010).
+   * Dose confirmation and medication_logs audit trail commit together in one DB
+   * transaction, strictly decoupled from stock deduction and caretaker alerts.
    */
   async markAsTaken(doseId: string, performedBy: string, notes?: string): Promise<ScheduledDose> {
-    // 1. Fetch current dose
-    const { data: dose, error: fetchErr } = await this.client
-      .from('scheduled_doses')
-      .select('*, medicines (name)')
-      .eq('id', doseId)
-      .single();
-
-    if (fetchErr || !dose) {
-      throw new Error('Scheduled dose not found');
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Transactional dose confirmation RPC "confirm_dose_atomic" is unavailable (database RPC client required).'
+      );
+      err.statusCode = 503;
+      throw err;
     }
 
-    if (dose.status === 'taken') {
-      console.log(`[DoseService] Dose ${doseId} is already marked as taken.`);
-      return dose;
+    const { data: rpcRows, error: rpcErr } = await this.client.rpc('confirm_dose_atomic', {
+      p_dose_id: doseId,
+      p_performed_by: performedBy,
+      p_notes: notes ?? null,
+    });
+
+    if (rpcErr || !rpcRows) {
+      const msg = String(rpcErr?.message || 'Failed to confirm dose');
+      const err: any = new Error(msg);
+      if (rpcErr?.code === 'PGRST202' || msg.includes('confirm_dose_atomic')) {
+        err.message = 'Transactional dose confirmation RPC "confirm_dose_atomic" is unavailable until migration 010 is applied.';
+        err.statusCode = 503;
+      } else if (rpcErr?.code === 'P0002') {
+        err.message = 'Scheduled dose not found';
+        err.statusCode = 404;
+      } else if (rpcErr?.code === '42501') {
+        err.statusCode = 403;
+      } else {
+        err.statusCode = 500;
+      }
+      throw err;
     }
 
-    const previousStatus = dose.status;
-    const now = new Date().toISOString();
+    const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+    const transitioned = Boolean(row?.transitioned);
 
-    // 2. Atomic state transition: only transition if status is NOT already 'taken'
-    const { data: updatedDose, error: updateErr } = await this.client
+    const { data: enrichedDose, error: fetchErr } = await this.client
       .from('scheduled_doses')
-      .update({
-        status: 'taken',
-        confirmed_at: now,
-        confirmed_by: performedBy,
-      })
-      .eq('id', doseId)
-      .neq('status', 'taken')
       .select('*, medicines (*)')
+      .eq('id', doseId)
       .maybeSingle();
 
-    if (updateErr) {
-      throw new Error(`Failed to confirm dose: ${updateErr?.message}`);
+    if (fetchErr || !enrichedDose) {
+      const fallback = (row?.dose || {}) as any;
+      if (!fallback.id) {
+        const err: any = new Error('Scheduled dose not found after confirmation');
+        err.statusCode = 404;
+        throw err;
+      }
+      return fallback as ScheduledDose;
     }
 
-    if (!updatedDose) {
-      console.log(`[DoseService] Concurrent request: Dose ${doseId} was already transitioned to taken by competing thread.`);
-      const { data: currentDose } = await this.client
-        .from('scheduled_doses')
-        .select('*, medicines (*)')
-        .eq('id', doseId)
-        .single();
-      return currentDose || dose;
+    if (!transitioned) {
+      console.log(`[DoseService] Dose ${doseId} is already marked as taken.`);
+      return {
+        ...enrichedDose,
+        medicine: (enrichedDose as any).medicines,
+      };
     }
 
-    // 3. Log event in medication_logs
-    const { error: logErr } = await this.client.from('medication_logs').insert({
-      dose_id: dose.id,
-      medicine_id: dose.medicine_id,
-      patient_id: dose.patient_id,
-      action: 'marked_taken',
-      performed_by: performedBy,
-      original_status: previousStatus,
-      new_status: 'taken',
-      notes: notes || (previousStatus === 'overdue' ? 'Confirmed after grace period' : 'Taken on schedule'),
-    });
-    if (logErr) {
-      console.warn('[DoseService] Warning recording marked_taken audit log:', logErr.message);
-    }
-
-    // 4. Coordinate stock deduction separately and idempotently (does not roll back dose confirmation)
-    const stockDeducted = await this.invService.deductStockForDose(updatedDose, performedBy);
+    // Stock deduction is strictly decoupled and idempotent (never rolls back dose confirmation)
+    const stockDeducted = await this.invService.deductStockForDose(enrichedDose, performedBy);
     if (!stockDeducted) {
-      console.warn(`[DoseService] Dose ${dose.id} confirmed, stock deduction could not be completed.`);
+      console.warn(`[DoseService] Dose ${doseId} confirmed, stock deduction could not be completed.`);
     }
 
-    // 5. If an overdue alert was already sent, notify caretakers THEN mark notified on success
-    if (dose.caretaker_alert_sent && !dose.late_confirmation_notified) {
-      const notified = await this.sendLateConfirmationToCaretakers(updatedDose);
+    // If an overdue alert was already sent, notify caretakers THEN mark notified on success
+    if (enrichedDose.caretaker_alert_sent && !enrichedDose.late_confirmation_notified) {
+      const notified = await this.sendLateConfirmationToCaretakers(enrichedDose);
       if (notified) {
-        await this.client
+        const { error: notifyFlagErr } = await this.client
           .from('scheduled_doses')
           .update({ late_confirmation_notified: true })
           .eq('id', doseId);
+        if (notifyFlagErr) {
+          console.warn('[DoseService] Warning updating late_confirmation_notified:', notifyFlagErr.message);
+        }
       }
     }
 
     return {
-      ...updatedDose,
-      medicine: (updatedDose as any).medicines,
+      ...enrichedDose,
+      medicine: (enrichedDose as any).medicines,
     };
   }
 
   /**
-   * Skip a dose with mandatory reason.
+   * Skip a dose with mandatory reason. Never overwrites a confirmed-taken dose.
    */
   async skipDose(doseId: string, performedBy: string, reason: string): Promise<ScheduledDose> {
-    if (!reason || reason.trim().length === 0) {
-      throw new Error('A reason is required to skip a scheduled dose');
+    const trimmedReason = String(reason || '').trim();
+    if (!trimmedReason) {
+      const err: any = new Error('A reason is required to skip a scheduled dose');
+      err.statusCode = 400;
+      throw err;
     }
 
     const { data: dose, error: fetchErr } = await this.client
       .from('scheduled_doses')
       .select('*')
       .eq('id', doseId)
-      .single();
+      .maybeSingle();
 
     if (fetchErr || !dose) {
-      throw new Error('Scheduled dose not found');
+      const err: any = new Error('Scheduled dose not found');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    if (dose.status === 'taken') {
+      const err: any = new Error('A dose already confirmed as taken cannot be skipped. Use status correction if needed.');
+      err.statusCode = 409;
+      throw err;
     }
 
     const previousStatus = dose.status;
@@ -204,18 +211,24 @@ export class DoseService {
       .from('scheduled_doses')
       .update({
         status: 'skipped',
-        skip_reason: reason,
+        skip_reason: trimmedReason,
         confirmed_by: performedBy,
       })
       .eq('id', doseId)
+      .neq('status', 'taken')
       .select('*, medicines (*)')
-      .single();
+      .maybeSingle();
 
-    if (updateErr || !updatedDose) {
-      throw new Error(`Failed to skip dose: ${updateErr?.message}`);
+    if (updateErr) {
+      throw new Error(`Failed to skip dose: ${updateErr.message}`);
+    }
+    if (!updatedDose) {
+      const err: any = new Error('Dose status changed concurrently and could not be skipped.');
+      err.statusCode = 409;
+      throw err;
     }
 
-    await this.client.from('medication_logs').insert({
+    const { error: logErr } = await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -223,8 +236,11 @@ export class DoseService {
       performed_by: performedBy,
       original_status: previousStatus,
       new_status: 'skipped',
-      notes: reason,
+      notes: trimmedReason,
     });
+    if (logErr) {
+      console.warn('[DoseService] Warning recording skipped medication log:', logErr.message);
+    }
 
     return {
       ...updatedDose,
@@ -236,13 +252,24 @@ export class DoseService {
    * Correct dose status (authorized correction with reason and audit log).
    */
   async correctDose(doseId: string, performedBy: string, newStatus: 'pending' | 'taken' | 'skipped' | 'missed', reason: string): Promise<ScheduledDose> {
-    const { data: dose } = await this.client
+    const trimmedReason = String(reason || '').trim();
+    if (!trimmedReason) {
+      const err: any = new Error('A reason is required to correct a dose status');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const { data: dose, error: fetchErr } = await this.client
       .from('scheduled_doses')
       .select('*')
       .eq('id', doseId)
-      .single();
+      .maybeSingle();
 
-    if (!dose) throw new Error('Dose not found');
+    if (fetchErr || !dose) {
+      const err: any = new Error('Dose not found');
+      err.statusCode = 404;
+      throw err;
+    }
 
     const prevStatus = dose.status;
     const { data: updated, error } = await this.client
@@ -250,7 +277,8 @@ export class DoseService {
       .update({
         status: newStatus,
         confirmed_by: performedBy,
-        skip_reason: newStatus === 'skipped' ? reason : dose.skip_reason,
+        confirmed_at: newStatus === 'taken' ? (dose.confirmed_at || new Date().toISOString()) : null,
+        skip_reason: newStatus === 'skipped' ? trimmedReason : dose.skip_reason,
       })
       .eq('id', doseId)
       .select('*, medicines (*)')
@@ -259,7 +287,7 @@ export class DoseService {
     if (error || !updated) throw new Error('Failed to correct dose status');
 
     // Audit log
-    await this.client.from('medication_logs').insert({
+    const { error: logErr } = await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -267,8 +295,11 @@ export class DoseService {
       performed_by: performedBy,
       original_status: prevStatus,
       new_status: newStatus,
-      notes: `Manual status correction: ${reason}`,
+      notes: `Manual status correction: ${trimmedReason}`,
     });
+    if (logErr) {
+      console.warn('[DoseService] Warning recording corrected medication log:', logErr.message);
+    }
 
     return {
       ...updated,

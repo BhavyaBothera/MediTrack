@@ -56,7 +56,9 @@ export const notificationsPage = {
 
     document.getElementById('btn-refresh-notifs')?.addEventListener('click', () => this.loadNotifications());
 
-    document.getElementById('btn-trigger-test-alert')?.addEventListener('click', async () => {
+    const testBtn = document.getElementById('btn-trigger-test-alert');
+    testBtn?.addEventListener('click', async () => {
+      testBtn.disabled = true;
       try {
         await api.post('/notifications/test-trigger', { type: 'system' });
         window.app.showToast('Pipeline notification dispatched.', 'success');
@@ -64,6 +66,8 @@ export const notificationsPage = {
         window.app.refreshNotificationBadge();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        testBtn.disabled = false;
       }
     });
 
@@ -76,7 +80,8 @@ export const notificationsPage = {
     if (!slot) return;
 
     try {
-      const res = await api.get('/notifications', { page: this.page, limit: 30 });
+      const pageLimit = this.filterUnread ? 100 : 30;
+      const res = await api.get('/notifications', { page: this.page, limit: pageLimit });
       let notifs = res.notifications || [];
       if (this.filterUnread) {
         notifs = notifs.filter(n => !n.is_read);
@@ -154,7 +159,7 @@ export const notificationsPage = {
       });
 
       const total = res.pagination?.total ?? notifs.length;
-      const totalPages = Math.max(1, Math.ceil(total / 30));
+      const totalPages = this.filterUnread ? 1 : Math.max(1, Math.ceil(total / 30));
       if (pager) {
         pager.innerHTML = totalPages > 1
           ? `

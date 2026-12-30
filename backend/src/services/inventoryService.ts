@@ -29,7 +29,7 @@ export class InventoryService {
       .from('medicine_inventory')
       .select('*')
       .eq('medicine_id', medicineId)
-      .single();
+      .maybeSingle();
 
     if (existing) return existing;
 
@@ -64,7 +64,7 @@ export class InventoryService {
       .from('inventory_transactions')
       .select('id')
       .eq('idempotency_key', idempotencyKey)
-      .single();
+      .maybeSingle();
 
     if (existingTx) {
       console.log(`[Inventory] Idempotency check: Dose ${dose.id} already deducted stock. Skipping.`);
@@ -76,7 +76,7 @@ export class InventoryService {
       .from('medicine_inventory')
       .select('*')
       .eq('medicine_id', dose.medicine_id)
-      .single();
+      .maybeSingle();
 
     if (invError || !inventory) {
       console.warn(`[Inventory] No inventory record for medicine ${dose.medicine_id}. Initializing with 0.`);
@@ -102,6 +102,11 @@ export class InventoryService {
         .eq('id', inventory.id)
         .gte('current_stock', qty)
         .select('*');
+
+      if (updateError) {
+        console.error('[Inventory] Failed conditional stock deduction update:', updateError.message);
+        return false;
+      }
 
       if (updatedRows && updatedRows.length > 0) {
         // Successfully deducted this unit
@@ -156,10 +161,10 @@ export class InventoryService {
   }
 
   /**
-   * Refill or manually adjust stock.
-   * Enforces medicine ownership (IDOR defense), validates positive refill quantities,
-   * and uses the atomic PostgreSQL RPC `adjust_medicine_stock_atomic` (migration 009)
-   * when available so balance updates and ledger inserts commit together.
+   * Refill or manually adjust stock strictly via the atomic PostgreSQL RPC
+   * `adjust_medicine_stock_atomic` (migrations 009 & 010).
+   * Fails closed with HTTP 503 if the RPC is unavailable; never falls back to
+   * non-transactional optimistic multi-step writes.
    */
   async updateStock(params: {
     medicineId: string;
@@ -170,7 +175,7 @@ export class InventoryService {
     performedBy: string;
     newThreshold?: number;
     idempotencyKey?: string;
-  }): Promise<{ success: boolean; currentStock: number }> {
+  }): Promise<{ success: boolean; currentStock: number; isLowStock: boolean; alreadyApplied: boolean }> {
     const qty = Number(params.quantityChange);
     if (!Number.isFinite(qty)) {
       const err: any = new Error('quantityChange must be a valid finite number.');
@@ -201,77 +206,50 @@ export class InventoryService {
       throw err;
     }
 
-    if (typeof this.client.rpc === 'function') {
-      const { data: rpcRows, error: rpcErr } = await this.client.rpc('adjust_medicine_stock_atomic', {
-        p_medicine_id: params.medicineId,
-        p_patient_id: params.patientId,
-        p_quantity_change: qty,
-        p_transaction_type: params.transactionType,
-        p_reference_note: params.referenceNote || 'Manual stock update',
-        p_performed_by: params.performedBy,
-        p_new_threshold: params.newThreshold !== undefined ? Number(params.newThreshold) : null,
-        p_idempotency_key: params.idempotencyKey ?? null,
-      });
-
-      if (!rpcErr && rpcRows) {
-        const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
-        return { success: true, currentStock: Number(row?.balance_after ?? 0) };
-      }
-
-      const rpcMsg = String(rpcErr?.message || '');
-      if (rpcErr && rpcErr.code !== 'PGRST202' && !rpcMsg.includes('adjust_medicine_stock_atomic')) {
-        throw new Error(`Failed updating stock: ${rpcMsg}`);
-      }
-    }
-
-    // Pre-migration-009 fallback: checked optimistic update verifying ownership
-    const inv = await this.getOrCreateInventory(params.medicineId, params.patientId);
-    if (inv.patient_id !== params.patientId) {
-      const err: any = new Error('Inventory ownership mismatch.');
-      err.statusCode = 403;
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Atomic inventory RPC "adjust_medicine_stock_atomic" is unavailable until migrations 009 and 010 are applied.'
+      );
+      err.statusCode = 503;
       throw err;
     }
 
-    const oldStock = Number(inv.current_stock);
-    const newBalance = Math.max(0, oldStock + qty);
-    const nextThreshold = params.newThreshold !== undefined ? Number(params.newThreshold) : Number(inv.low_stock_threshold);
-    const isLowStock = newBalance <= nextThreshold;
-
-    const { data: updatedInv, error: updateErr } = await this.client
-      .from('medicine_inventory')
-      .update({
-        current_stock: newBalance,
-        low_stock_threshold: nextThreshold,
-        last_refill_date: params.transactionType === 'manual_refill' ? new Date().toISOString().split('T')[0] : inv.last_refill_date,
-        last_refill_quantity: params.transactionType === 'manual_refill' ? qty : inv.last_refill_quantity,
-        low_stock_alert_sent: isLowStock,
-      })
-      .eq('id', inv.id)
-      .eq('current_stock', oldStock)
-      .select('id')
-      .maybeSingle();
-
-    if (updateErr) throw updateErr;
-    if (!updatedInv) {
-      const err: any = new Error('Stock changed concurrently. Please retry.');
-      err.statusCode = 409;
-      throw err;
-    }
-
-    const { error: txErr } = await this.client.from('inventory_transactions').insert({
-      inventory_id: inv.id,
-      medicine_id: params.medicineId,
-      patient_id: params.patientId,
-      transaction_type: params.transactionType,
-      quantity_change: newBalance - oldStock,
-      balance_after: newBalance,
-      reference_note: params.referenceNote || 'Manual stock update',
-      idempotency_key: params.idempotencyKey ?? null,
-      performed_by: params.performedBy,
+    const { data: rpcRows, error: rpcErr } = await this.client.rpc('adjust_medicine_stock_atomic', {
+      p_medicine_id: params.medicineId,
+      p_patient_id: params.patientId,
+      p_quantity_change: qty,
+      p_transaction_type: params.transactionType,
+      p_reference_note: params.referenceNote || 'Manual stock update',
+      p_performed_by: params.performedBy,
+      p_new_threshold: params.newThreshold !== undefined ? Number(params.newThreshold) : null,
+      p_idempotency_key: params.idempotencyKey ?? null,
     });
-    if (txErr) throw txErr;
 
-    return { success: true, currentStock: newBalance };
+    if (rpcErr || !rpcRows) {
+      const rpcMsg = String(rpcErr?.message || 'Stock update RPC failed');
+      const err: any = new Error(rpcMsg);
+      if (rpcErr?.code === 'PGRST202' || rpcMsg.includes('adjust_medicine_stock_atomic')) {
+        err.message =
+          'Atomic inventory RPC "adjust_medicine_stock_atomic" is unavailable until migrations 009 and 010 are applied.';
+        err.statusCode = 503;
+      } else if (rpcErr?.code === '42501') {
+        err.statusCode = 403;
+      } else if (rpcErr?.code === '22023') {
+        err.statusCode = 400;
+      } else {
+        err.message = `Failed updating stock: ${rpcMsg}`;
+        err.statusCode = 500;
+      }
+      throw err;
+    }
+
+    const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+    return {
+      success: true,
+      currentStock: Number(row?.balance_after ?? 0),
+      isLowStock: Boolean(row?.is_low_stock),
+      alreadyApplied: Boolean(row?.already_applied),
+    };
   }
 
   /**

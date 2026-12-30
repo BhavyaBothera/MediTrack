@@ -4,6 +4,8 @@ import { escapeHtml, formatDateTimeShort, icon, openPromptModal, renderErrorStat
 export const adminPage = {
   search: '',
   roleFilter: '',
+  usersPage: 1,
+  auditPage: 1,
 
   async render() {
     return `
@@ -41,13 +43,13 @@ export const adminPage = {
         <div class="surface-card-header">
           <h3 class="surface-card-title">User Directory</h3>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <select id="adm-role-filter" class="form-select" style="width:140px;">
+            <select id="adm-role-filter" class="form-select" style="width:140px;" aria-label="Filter by role">
               <option value="">All roles</option>
               <option value="patient">Patient</option>
               <option value="caretaker">Caretaker</option>
               <option value="admin">Admin</option>
             </select>
-            <input type="text" id="adm-search" class="form-control" style="width:210px;" placeholder="Search email or name..." />
+            <input type="text" id="adm-search" class="form-control" style="width:210px;" placeholder="Search email or name..." aria-label="Search accounts" />
           </div>
         </div>
         <div class="table-responsive">
@@ -67,6 +69,7 @@ export const adminPage = {
             </tbody>
           </table>
         </div>
+        <div id="adm-users-pager" style="display:flex; justify-content:center; gap:8px; margin-top:14px;"></div>
       </div>
 
       <div class="surface-card">
@@ -89,13 +92,17 @@ export const adminPage = {
             </tbody>
           </table>
         </div>
+        <div id="adm-audit-pager" style="display:flex; justify-content:center; gap:8px; margin-top:14px;"></div>
       </div>
     `;
   },
 
   async init() {
+    this.usersPage = 1;
+    this.auditPage = 1;
     document.getElementById('adm-role-filter')?.addEventListener('change', e => {
       this.roleFilter = e.target.value;
+      this.usersPage = 1;
       this.loadUsers();
     });
 
@@ -104,6 +111,7 @@ export const adminPage = {
       clearTimeout(timer);
       timer = setTimeout(() => {
         this.search = e.target.value.trim();
+        this.usersPage = 1;
         this.loadUsers();
       }, 220);
     });
@@ -120,19 +128,27 @@ export const adminPage = {
       document.getElementById('adm-inactive').textContent = o.inactiveUsers ?? 0;
       document.getElementById('adm-links').textContent = o.acceptedCaretakerLinks ?? 0;
       document.getElementById('adm-audits').textContent = o.totalAuditEvents ?? 0;
-    } catch {
-      // Non-blocking
+    } catch (err) {
+      window.app?.showToast(`Overview unavailable: ${err.message}`, 'warning');
     }
   },
 
   async loadUsers() {
     const tbody = document.getElementById('adm-users-body');
+    const pager = document.getElementById('adm-users-pager');
     if (!tbody) return;
     try {
-      const res = await api.get('/admin/users', { search: this.search, role: this.roleFilter });
+      const limit = 25;
+      const res = await api.get('/admin/users', {
+        search: this.search,
+        role: this.roleFilter,
+        page: this.usersPage,
+        limit,
+      });
       const users = res.users || [];
       if (users.length === 0) {
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:var(--text-muted);">No matching accounts.</td></tr>`;
+        if (pager) pager.innerHTML = '';
         return;
       }
 
@@ -203,6 +219,25 @@ export const adminPage = {
           }
         });
       });
+      const totalUsers = res.pagination?.total ?? users.length;
+      const totalUserPages = Math.max(1, Math.ceil(totalUsers / 25));
+      if (pager) {
+        pager.innerHTML = totalUserPages > 1
+          ? `
+            <button type="button" class="btn btn-outline btn-sm" id="adm-users-prev" ${this.usersPage <= 1 ? 'disabled' : ''}>Previous</button>
+            <span style="font-size:12.5px; color:var(--text-muted); align-self:center;">Page ${this.usersPage} of ${totalUserPages}</span>
+            <button type="button" class="btn btn-outline btn-sm" id="adm-users-next" ${this.usersPage >= totalUserPages ? 'disabled' : ''}>Next</button>
+          `
+          : '';
+        document.getElementById('adm-users-prev')?.addEventListener('click', () => {
+          this.usersPage -= 1;
+          this.loadUsers();
+        });
+        document.getElementById('adm-users-next')?.addEventListener('click', () => {
+          this.usersPage += 1;
+          this.loadUsers();
+        });
+      }
     } catch (err) {
       tbody.innerHTML = `<tr><td colspan="6">${renderErrorState({ title: 'Unable to load accounts', message: err.message })}</td></tr>`;
     }
@@ -210,12 +245,15 @@ export const adminPage = {
 
   async loadAuditLogs() {
     const tbody = document.getElementById('adm-audit-body');
+    const pager = document.getElementById('adm-audit-pager');
     if (!tbody) return;
     try {
-      const res = await api.get('/admin/audit-logs', { limit: 30 });
+      const limit = 30;
+      const res = await api.get('/admin/audit-logs', { page: this.auditPage, limit });
       const rows = res.auditLogs || [];
       if (rows.length === 0) {
         tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:24px; color:var(--text-muted);">No audit events recorded yet.</td></tr>`;
+        if (pager) pager.innerHTML = '';
         return;
       }
       tbody.innerHTML = rows.map(r => `
@@ -227,6 +265,26 @@ export const adminPage = {
           <td><code style="font-size:11px; color:var(--text-secondary);">${escapeHtml(JSON.stringify(r.new_values || {}))}</code></td>
         </tr>
       `).join('');
+
+      const totalAudits = res.pagination?.total ?? rows.length;
+      const totalAuditPages = Math.max(1, Math.ceil(totalAudits / limit));
+      if (pager) {
+        pager.innerHTML = totalAuditPages > 1
+          ? `
+            <button type="button" class="btn btn-outline btn-sm" id="adm-audit-prev" ${this.auditPage <= 1 ? 'disabled' : ''}>Previous</button>
+            <span style="font-size:12.5px; color:var(--text-muted); align-self:center;">Page ${this.auditPage} of ${totalAuditPages}</span>
+            <button type="button" class="btn btn-outline btn-sm" id="adm-audit-next" ${this.auditPage >= totalAuditPages ? 'disabled' : ''}>Next</button>
+          `
+          : '';
+        document.getElementById('adm-audit-prev')?.addEventListener('click', () => {
+          this.auditPage -= 1;
+          this.loadAuditLogs();
+        });
+        document.getElementById('adm-audit-next')?.addEventListener('click', () => {
+          this.auditPage += 1;
+          this.loadAuditLogs();
+        });
+      }
     } catch (err) {
       tbody.innerHTML = `<tr><td colspan="5">${renderErrorState({ title: 'Unable to load audit logs', message: err.message })}</td></tr>`;
     }

@@ -70,7 +70,7 @@ export class DoseController {
         .from('scheduled_doses')
         .select('patient_id')
         .eq('id', id)
-        .single();
+        .maybeSingle();
 
       if (!dose) {
         res.status(404).json({ success: false, error: 'Dose record not found' });
@@ -83,7 +83,7 @@ export class DoseController {
       const updated = await doseService.markAsTaken(id, req.user!.id, notes);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 500;
       res.status(status).json({ success: false, error: err.message });
     }
   }
@@ -111,7 +111,7 @@ export class DoseController {
         .from('scheduled_doses')
         .select('patient_id')
         .eq('id', id)
-        .single();
+        .maybeSingle();
 
       if (!dose) {
         res.status(404).json({ success: false, error: 'Dose record not found' });
@@ -124,7 +124,7 @@ export class DoseController {
       const updated = await doseService.skipDose(id, req.user!.id, reason);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 500;
       res.status(status).json({ success: false, error: err.message });
     }
   }
@@ -152,7 +152,7 @@ export class DoseController {
         .from('scheduled_doses')
         .select('patient_id')
         .eq('id', id)
-        .single();
+        .maybeSingle();
 
       if (!dose) {
         res.status(404).json({ success: false, error: 'Dose not found' });
@@ -165,7 +165,7 @@ export class DoseController {
       const updated = await doseService.correctDose(id, req.user!.id, newStatus, reason);
       res.json({ success: true, dose: updated });
     } catch (err: any) {
-      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 500;
       res.status(status).json({ success: false, error: err.message });
     }
   }

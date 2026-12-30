@@ -8,6 +8,7 @@ import { inventoryPage } from './pages/inventoryPage.js';
 import { analyticsPage } from './pages/analyticsPage.js';
 import { calendarPage } from './pages/calendarPage.js';
 import { prescriptionsPage } from './pages/prescriptionsPage.js';
+import { doctorsPage } from './pages/doctorsPage.js';
 import { caretakersPage } from './pages/caretakersPage.js';
 import { patientsPage } from './pages/patientsPage.js';
 import { notificationsPage } from './pages/notificationsPage.js';
@@ -23,6 +24,7 @@ const PAGE_META = {
   medicine: { title: 'Medicine Details', subtitle: 'Schedule configuration, stock level, and history' },
   inventory: { title: 'Inventory', subtitle: 'On-hand stock, supply estimates, and transaction ledger' },
   prescriptions: { title: 'Prescriptions', subtitle: 'Private prescription documents and advisory notes review' },
+  doctors: { title: 'Doctors Directory', subtitle: 'Prescribing clinicians, specialties, and contact details' },
   caretakers: { title: 'Caretakers', subtitle: 'Manage consent, alert access, and revocable permissions' },
   patients: { title: 'Patients', subtitle: 'Authorized patient accounts and caretaker switching' },
   analytics: { title: 'Analytics & Reports', subtitle: 'Adherence trends and exportable CSV / PDF summaries' },
@@ -42,6 +44,7 @@ const routes = {
   analytics: analyticsPage,
   calendar: calendarPage,
   prescriptions: prescriptionsPage,
+  doctors: doctorsPage,
   caretakers: caretakersPage,
   patients: patientsPage,
   notifications: notificationsPage,

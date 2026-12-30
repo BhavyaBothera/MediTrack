@@ -13,6 +13,7 @@ export const medicinesPage = {
   currentStatus: 'active',
   searchQuery: '',
   prescriptionsCache: [],
+  doctorsCache: [],
 
   async render() {
     return `
@@ -152,15 +153,22 @@ export const medicinesPage = {
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label" for="form-med-doctor">Prescribing Doctor</label>
-                  <input type="text" id="form-med-doctor" class="form-control" placeholder="Optional" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label" for="form-med-rx">Linked Prescription (Optional)</label>
-                  <select id="form-med-rx" class="form-select">
-                    <option value="">None</option>
+                  <label class="form-label" for="form-med-doctor-id">Directory Doctor (Optional)</label>
+                  <select id="form-med-doctor-id" class="form-select">
+                    <option value="">Not linked</option>
                   </select>
                 </div>
+                <div class="form-group">
+                  <label class="form-label" for="form-med-doctor">Prescribing Doctor Name</label>
+                  <input type="text" id="form-med-doctor" class="form-control" placeholder="Optional override" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="form-med-rx">Linked Prescription (Optional)</label>
+                <select id="form-med-rx" class="form-select">
+                  <option value="">None</option>
+                </select>
               </div>
 
               <div class="form-group" style="margin-bottom:0;">
@@ -213,12 +221,46 @@ export const medicinesPage = {
       }, 220);
     });
 
+    document.getElementById('form-med-doctor-id')?.addEventListener('change', e => {
+      const selected = this.doctorsCache.find(d => d.id === e.currentTarget.value);
+      const docNameInput = document.getElementById('form-med-doctor');
+      if (selected && docNameInput && !docNameInput.value.trim()) {
+        docNameInput.value = selected.name;
+      }
+    });
+
     form?.addEventListener('submit', async e => {
       e.preventDefault();
       await this.saveMedicine();
     });
 
-    await Promise.all([this.loadPrescriptionsDropdown(), this.loadMedicines()]);
+    await Promise.all([
+      this.loadPrescriptionsDropdown(),
+      this.loadDoctorsDropdown(),
+      this.loadMedicines(),
+    ]);
+
+    const pendingEditId = sessionStorage.getItem('meditrack_edit_med');
+    if (pendingEditId) {
+      sessionStorage.removeItem('meditrack_edit_med');
+      await this.openEditModal(pendingEditId);
+    }
+  },
+
+  async loadDoctorsDropdown() {
+    const sel = document.getElementById('form-med-doctor-id');
+    const patientId = api.getActivePatientId();
+    if (!sel || !patientId) return;
+    try {
+      const res = await api.get('/doctors', { patientId });
+      const doctors = res.doctors || [];
+      this.doctorsCache = doctors;
+      sel.innerHTML = `<option value="">Not linked</option>${doctors.map(d =>
+        `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${d.specialization ? ` (${escapeHtml(d.specialization)})` : ''}</option>`
+      ).join('')}`;
+    } catch {
+      // Non-blocking
+    }
   },
 
   async loadPrescriptionsDropdown() {
@@ -296,7 +338,7 @@ export const medicinesPage = {
                 ${m.brand_name ? `<p style="font-weight:600; color:var(--primary-600); font-size:12.5px;">${escapeHtml(m.brand_name)}</p>` : ''}
                 <p style="margin-top:6px;">${escapeHtml(m.prescribed_dosage)} • ${escapeHtml(formatFoodTiming(m.food_timing))}</p>
                 <p style="font-size:12px; color:var(--text-muted); margin-top:4px;">${icon('clock', 13)} ${escapeHtml(timesStr)}</p>
-                ${m.prescribing_doctor_name ? `<p style="font-size:12px; color:var(--text-muted); margin-top:2px;">Prescriber: ${escapeHtml(m.prescribing_doctor_name)}</p>` : ''}
+                ${(m.doctors?.name || m.prescribing_doctor_name) ? `<p style="font-size:12px; color:var(--text-muted); margin-top:2px;">Prescriber: ${escapeHtml(m.doctors?.name || m.prescribing_doctor_name)}</p>` : ''}
                 ${isDiscontinued && m.discontinuation_reason ? `<p style="font-size:12px; color:var(--status-missed-text); margin-top:6px;">Reason: ${escapeHtml(m.discontinuation_reason)}</p>` : ''}
               </div>
             </div>
@@ -355,6 +397,7 @@ export const medicinesPage = {
       document.getElementById('form-med-start').value = m.start_date || todayLocalIso();
       document.getElementById('form-med-end').value = m.end_date || '';
       document.getElementById('form-med-times').value = timesStr;
+      document.getElementById('form-med-doctor-id').value = m.doctor_id || '';
       document.getElementById('form-med-doctor').value = m.prescribing_doctor_name || '';
       document.getElementById('form-med-rx').value = m.prescription_id || '';
       document.getElementById('form-med-instructions').value = m.additional_instructions || '';
@@ -388,6 +431,7 @@ export const medicinesPage = {
       units_per_intake: units,
       start_date: document.getElementById('form-med-start').value || undefined,
       end_date: document.getElementById('form-med-end').value || null,
+      doctor_id: document.getElementById('form-med-doctor-id').value || null,
       prescribing_doctor_name: document.getElementById('form-med-doctor').value.trim() || null,
       prescription_id: document.getElementById('form-med-rx').value || null,
       additional_instructions: document.getElementById('form-med-instructions').value.trim() || null,

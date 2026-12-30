@@ -87,7 +87,8 @@ export class CaretakerController {
       const rel = await caretakerService.acceptInvitation(inviteToken, req.user!.id, req.user!.email);
       res.json({ success: true, relationship: rel });
     } catch (err: any) {
-      res.status(400).json({ success: false, error: err.message });
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 400;
+      res.status(status).json({ success: false, error: err.message });
     }
   }
 

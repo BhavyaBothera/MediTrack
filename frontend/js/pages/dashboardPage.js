@@ -137,6 +137,11 @@ export const dashboardPage = {
   },
 
   async init() {
+    document.getElementById('btn-refresh-dashboard')?.addEventListener('click', () => this.refreshAll());
+    await this.refreshAll();
+  },
+
+  async refreshAll() {
     const user = api.getUser();
     if (user?.role === 'caretaker') {
       await this.renderCaretakerBanner();
@@ -149,8 +154,6 @@ export const dashboardPage = {
       this.loadStockAlerts(),
       this.loadChannelStatuses(),
     ]);
-
-    document.getElementById('btn-refresh-dashboard')?.addEventListener('click', () => this.init());
   },
 
   async renderCaretakerBanner() {
@@ -214,6 +217,8 @@ export const dashboardPage = {
         const el = document.getElementById(id);
         if (el) el.textContent = '0';
       });
+      const bar = document.getElementById('progress-bar-inner');
+      if (bar) bar.style.width = '0%';
       const prog = document.getElementById('progress-text');
       if (prog) prog.textContent = 'Select a linked patient to view doses';
       if (listSlot) {

@@ -19,6 +19,12 @@ export class AdminController {
           .eq('status', 'accepted'),
       ]);
 
+      const firstError =
+        usersRes.error || activeUsersRes.error || auditCountRes.error || relationshipsRes.error;
+      if (firstError) {
+        throw firstError;
+      }
+
       res.json({
         success: true,
         overview: {
@@ -116,7 +122,7 @@ export class AdminController {
         if (error.code === 'PGRST202' || msg.includes('admin_update_user_account')) {
           res.status(503).json({
             success: false,
-            error: 'Account administration RPC is unavailable until migration 009 is applied.',
+            error: 'Account administration RPC is unavailable until migrations 009 and 010 are applied.',
           });
           return;
         }
@@ -135,7 +141,13 @@ export class AdminController {
         throw error;
       }
 
-      res.json({ success: true, user: data });
+      const updatedUser = Array.isArray(data) ? data[0] : data;
+      if (!updatedUser) {
+        res.status(500).json({ success: false, error: 'Account update did not return a profile record' });
+        return;
+      }
+
+      res.json({ success: true, user: updatedUser });
     } catch (err: any) {
       console.error('[AdminController.updateUserAccount]', err?.message || err);
       res.status(500).json({ success: false, error: 'Failed to update user account' });

@@ -217,65 +217,76 @@ export class CaretakerService {
   }
 
   /**
-   * Accept an invitation with explicit pending-status, self-link, and email verification.
-   * Rotates invite_token upon acceptance so tokens cannot be replayed.
+   * Atomically accept an invitation with row locking, email verification, self-link
+   * blocking, audit logging, and token rotation via `accept_caretaker_invitation_atomic`
+   * (migration 010). Fails closed if the RPC is unavailable.
    */
   async acceptInvitation(inviteToken: string, caretakerUserId: string, caretakerEmail?: string): Promise<any> {
     const trimmedToken = String(inviteToken || '').trim();
     if (!trimmedToken) {
-      throw new Error('Invitation token is required');
+      const err: any = new Error('Invitation token is required');
+      err.statusCode = 400;
+      throw err;
     }
 
-    const { data: rel, error } = await this.client
-      .from('patient_caretaker_relationships')
-      .select('*')
-      .eq('invite_token', trimmedToken)
-      .maybeSingle();
-
-    if (error || !rel) {
-      throw new Error('Invalid or expired invitation token');
+    const normalizedEmail = String(caretakerEmail || '').trim().toLowerCase();
+    if (!normalizedEmail) {
+      const err: any = new Error('Caretaker account email is required to accept an invitation');
+      err.statusCode = 400;
+      throw err;
     }
 
-    if (rel.status !== 'pending') {
-      throw new Error(`Invitation is no longer pending (current status: ${rel.status})`);
-    }
-
-    if (rel.patient_id === caretakerUserId) {
-      throw new Error('You cannot accept your own caretaker invitation');
-    }
-
-    if (caretakerEmail && rel.invite_email && rel.invite_email.trim().toLowerCase() !== caretakerEmail.trim().toLowerCase()) {
-      throw new Error('This invitation was issued to a different email address');
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Transactional invitation acceptance RPC "accept_caretaker_invitation_atomic" is unavailable until migration 010 is applied.'
+      );
+      err.statusCode = 503;
+      throw err;
     }
 
     const rotatedToken = crypto.randomBytes(24).toString('hex');
-    const { data: updated, error: updateErr } = await this.client
-      .from('patient_caretaker_relationships')
-      .update({
-        caretaker_id: caretakerUserId,
-        status: 'accepted',
-        responded_at: new Date().toISOString(),
-        invite_token: rotatedToken,
-      })
-      .eq('id', rel.id)
-      .eq('status', 'pending')
-      .select('id, patient_id, caretaker_id, relationship_type, status, invited_at, responded_at')
-      .maybeSingle();
-
-    if (updateErr || !updated) {
-      throw new Error('Invitation could not be accepted (it may have already been processed or revoked)');
-    }
-
-    await this.notifier.notifyUser({
-      recipientId: rel.patient_id,
-      patientId: rel.patient_id,
-      type: 'system',
-      title: 'Caretaker Invitation Accepted',
-      message: 'Your caretaker invitation has been accepted.',
-      severity: 'info',
+    const { data: updated, error: rpcErr } = await this.client.rpc('accept_caretaker_invitation_atomic', {
+      p_invite_token: trimmedToken,
+      p_caretaker_user_id: caretakerUserId,
+      p_caretaker_email: normalizedEmail,
+      p_rotated_token: rotatedToken,
     });
 
-    return updated;
+    if (rpcErr || !updated) {
+      const msg = String(rpcErr?.message || 'Invitation could not be accepted');
+      const err: any = new Error(msg);
+      if (rpcErr?.code === 'PGRST202' || msg.includes('accept_caretaker_invitation_atomic')) {
+        err.message =
+          'Transactional invitation acceptance RPC "accept_caretaker_invitation_atomic" is unavailable until migration 010 is applied.';
+        err.statusCode = 503;
+      } else if (rpcErr?.code === 'P0002') {
+        err.statusCode = 404;
+      } else if (rpcErr?.code === '42501') {
+        err.statusCode = 403;
+      } else if (rpcErr?.code === '22023') {
+        err.statusCode = 400;
+      } else {
+        err.statusCode = 500;
+      }
+      throw err;
+    }
+
+    const relationship = Array.isArray(updated) ? updated[0] : updated;
+
+    await this.notifier
+      .notifyUser({
+        recipientId: relationship.patient_id,
+        patientId: relationship.patient_id,
+        type: 'system',
+        title: 'Caretaker Invitation Accepted',
+        message: 'Your caretaker invitation has been accepted.',
+        severity: 'info',
+      })
+      .catch(err => {
+        console.warn('[CaretakerService] Warning notifying patient of accepted invitation:', err?.message || err);
+      });
+
+    return relationship;
   }
 
   /**
@@ -333,7 +344,7 @@ export class CaretakerService {
   }
 
   /**
-   * Revoke caretaker access immediately and rotate invite token.
+   * Revoke caretaker access immediately, rotate invite token, and record an audit event.
    */
   async revokeCaretaker(relationshipId: string, patientId: string): Promise<void> {
     const rotatedToken = crypto.randomBytes(24).toString('hex');
@@ -346,7 +357,7 @@ export class CaretakerService {
       })
       .eq('id', relationshipId)
       .eq('patient_id', patientId)
-      .select('id')
+      .select('id, caretaker_id')
       .maybeSingle();
 
     if (error) throw error;
@@ -354,6 +365,17 @@ export class CaretakerService {
       const notFound: any = new Error('Caretaker relationship not found or access denied');
       notFound.statusCode = 404;
       throw notFound;
+    }
+
+    const { error: auditErr } = await this.client.from('audit_logs').insert({
+      user_id: patientId,
+      action: 'revoke_caretaker',
+      entity_type: 'patient_caretaker_relationship',
+      entity_id: data.id,
+      new_values: { status: 'revoked', caretaker_id: data.caretaker_id ?? null },
+    });
+    if (auditErr) {
+      console.warn('[CaretakerService] Warning writing revoke_caretaker audit log:', auditErr.message);
     }
   }
 }

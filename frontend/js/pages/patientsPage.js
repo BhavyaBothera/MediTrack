@@ -49,6 +49,9 @@ export const patientsPage = {
     });
     document.getElementById('btn-close-pt-accept')?.addEventListener('click', () => modal?.classList.remove('active'));
     document.getElementById('btn-cancel-pt-accept')?.addEventListener('click', () => modal?.classList.remove('active'));
+    modal?.addEventListener('click', e => {
+      if (e.target === modal) modal.classList.remove('active');
+    });
 
     document.getElementById('patients-accept-form')?.addEventListener('submit', async e => {
       e.preventDefault();

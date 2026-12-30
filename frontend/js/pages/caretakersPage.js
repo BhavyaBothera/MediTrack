@@ -178,6 +178,12 @@ export const caretakersPage = {
     document.getElementById('btn-close-perm-modal')?.addEventListener('click', () => permModal?.classList.remove('active'));
     document.getElementById('btn-cancel-perm')?.addEventListener('click', () => permModal?.classList.remove('active'));
 
+    [inviteModal, acceptModal, permModal].forEach(m => {
+      m?.addEventListener('click', e => {
+        if (e.target === m) m.classList.remove('active');
+      });
+    });
+
     document.getElementById('invite-form')?.addEventListener('submit', async e => {
       e.preventDefault();
       try {
@@ -281,7 +287,7 @@ export const caretakersPage = {
                 ${c.status === 'pending' && c.invite_token ? `
                   <div style="margin-top:10px; padding:8px 10px; background:var(--bg-surface-alt); border:1px solid var(--border-color); border-radius:var(--radius-sm); display:flex; justify-content:space-between; align-items:center; gap:6px;">
                     <code style="font-size:11px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(c.invite_token)}</code>
-                    <button type="button" class="btn btn-outline btn-sm btn-copy-token" data-token="${escapeHtml(c.invite_token)}" style="padding:3px 7px;">${icon('copy', 12)}</button>
+                    <button type="button" class="btn btn-outline btn-sm btn-copy-token" data-token="${escapeHtml(c.invite_token)}" aria-label="Copy invite token" style="padding:3px 7px;">${icon('copy', 12)}</button>
                   </div>
                 ` : ''}
               </div>

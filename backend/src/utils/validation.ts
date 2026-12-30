@@ -144,6 +144,7 @@ export const createMedicineSchema = z.object({
   start_date: z.string().regex(DATE_YYYYMMDD_REGEX).optional(),
   end_date: z.string().regex(DATE_YYYYMMDD_REGEX).optional().nullable(),
   prescribing_doctor_name: z.string().trim().max(160).optional().nullable(),
+  doctor_id: z.string().uuid().optional().nullable(),
   prescription_reference: z.string().trim().max(160).optional().nullable(),
   prescription_id: z.string().uuid().optional().nullable(),
   additional_instructions: z.string().trim().max(1000).optional().nullable(),
@@ -218,4 +219,23 @@ export const notificationPreferencesSchema = z
       .nullable(),
   })
   .strict();
+
+export const doctorSchema = z
+  .object({
+    patientId: z.string().uuid().optional(),
+    name: z.string().trim().min(2, 'Doctor name is required').max(160),
+    specialization: z.string().trim().max(120).optional().nullable(),
+    clinic_hospital: z.string().trim().max(180).optional().nullable(),
+    phone: z.string().trim().max(32).optional().nullable(),
+    email: z
+      .union([z.string().trim().email('Valid email address required').max(254), z.literal('')])
+      .optional()
+      .nullable()
+      .transform(v => (v === '' ? null : v ?? null)),
+    address: z.string().trim().max(300).optional().nullable(),
+    notes: z.string().trim().max(1000).optional().nullable(),
+  })
+  .strict();
+
+export const updateDoctorSchema = doctorSchema.partial().omit({ patientId: true });
 

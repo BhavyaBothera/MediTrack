@@ -154,55 +154,44 @@ export class PrescriptionService {
   }
 
   /**
-   * Safely revokes a prescription (patient-only) and removes its private storage object
-   * while preserving the revision history metadata.
+   * Atomically revokes a prescription (patient-only) and records its revision history
+   * via `revoke_prescription_atomic` (migration 010), then deletes the private storage object.
    */
   async revokePrescription(prescriptionId: string, patientId: string, reason: string): Promise<any> {
-    const { data: existing, error: fetchErr } = await supabaseAdmin
-      .from('prescriptions')
-      .select('*')
-      .eq('id', prescriptionId)
-      .eq('patient_id', patientId)
-      .maybeSingle();
+    const { data: rpcRows, error: rpcErr } = await supabaseAdmin.rpc('revoke_prescription_atomic', {
+      p_prescription_id: prescriptionId,
+      p_patient_id: patientId,
+      p_reason: reason || 'Revoked by patient',
+    });
 
-    if (fetchErr || !existing) {
-      const err: any = new Error('Prescription not found');
-      err.statusCode = 404;
+    if (rpcErr || !rpcRows) {
+      const msg = String(rpcErr?.message || 'Failed to revoke prescription');
+      const err: any = new Error(msg);
+      if (rpcErr?.code === 'PGRST202' || msg.includes('revoke_prescription_atomic')) {
+        err.message =
+          'Transactional prescription revocation RPC "revoke_prescription_atomic" is unavailable until migration 010 is applied.';
+        err.statusCode = 503;
+      } else if (rpcErr?.code === 'P0002') {
+        err.message = 'Prescription not found';
+        err.statusCode = 404;
+      } else if (rpcErr?.code === '42501') {
+        err.statusCode = 403;
+      } else {
+        err.statusCode = 500;
+      }
       throw err;
     }
 
-    const now = new Date().toISOString();
-    const { data: updated, error: updateErr } = await supabaseAdmin
-      .from('prescriptions')
-      .update({
-        status: 'revoked',
-        revoked_at: now,
-        revoked_reason: reason || 'Revoked by patient',
-      })
-      .eq('id', prescriptionId)
-      .eq('patient_id', patientId)
-      .select('id, patient_id, doctor_name, prescription_date, status, revoked_at, revoked_reason, updated_at')
-      .single();
-
-    if (updateErr || !updated) {
-      throw new Error(`Failed to revoke prescription: ${updateErr?.message || 'Unknown error'}`);
+    const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+    const storagePath = row?.storage_path as string | null | undefined;
+    if (storagePath && storagePath.startsWith(`${patientId}/`)) {
+      const { error: removeErr } = await supabaseAdmin.storage.from('prescriptions').remove([storagePath]);
+      if (removeErr) {
+        console.warn('[Prescription] Failed removing revoked storage object:', removeErr.message);
+      }
     }
 
-    if (existing.file_url && existing.file_url.startsWith(`${patientId}/`)) {
-      await supabaseAdmin.storage.from('prescriptions').remove([existing.file_url]).catch(err => {
-        console.warn('[Prescription] Failed removing revoked storage object:', err?.message);
-      });
-    }
-
-    await supabaseAdmin.from('prescription_revisions').insert({
-      prescription_id: prescriptionId,
-      revision_number: 1,
-      change_summary: `Revoked: ${reason || 'Revoked by patient'}`,
-      previous_file_url: null,
-      updated_by: patientId,
-    });
-
-    return updated;
+    return row?.prescription || row;
   }
 
   /**

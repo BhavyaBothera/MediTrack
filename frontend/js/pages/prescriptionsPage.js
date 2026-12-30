@@ -94,6 +94,9 @@ export const prescriptionsPage = {
     });
     document.getElementById('btn-close-pres-modal')?.addEventListener('click', closeModal);
     document.getElementById('btn-cancel-pres')?.addEventListener('click', closeModal);
+    modal?.addEventListener('click', e => {
+      if (e.target === modal) closeModal();
+    });
 
     form?.addEventListener('submit', async e => {
       e.preventDefault();

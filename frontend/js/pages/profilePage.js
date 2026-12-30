@@ -91,6 +91,27 @@ export const profilePage = {
   },
 
   async init() {
+    try {
+      const meRes = await api.get('/auth/me');
+      if (meRes.user) {
+        api.setSession(api.getToken(), meRes.user);
+        window.app.initUserUI();
+        const u = meRes.user;
+        const nameEl = document.getElementById('prof-name');
+        const phoneEl = document.getElementById('prof-phone');
+        const tzEl = document.getElementById('prof-tz');
+        const emgNameEl = document.getElementById('prof-emg-name');
+        const emgPhoneEl = document.getElementById('prof-emg-phone');
+        if (nameEl) nameEl.value = u.full_name || '';
+        if (phoneEl) phoneEl.value = u.phone || '';
+        if (tzEl && u.timezone) tzEl.value = u.timezone;
+        if (emgNameEl) emgNameEl.value = u.emergency_contact_name || '';
+        if (emgPhoneEl) emgPhoneEl.value = u.emergency_contact_phone || '';
+      }
+    } catch {
+      // Fall back to cached session profile on transient errors
+    }
+
     document.getElementById('profile-form')?.addEventListener('submit', async e => {
       e.preventDefault();
       const btn = document.getElementById('btn-save-profile');

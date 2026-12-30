@@ -1,24 +1,20 @@
 import { Request, Response, NextFunction } from 'express';
+import { supabaseAdmin } from '../config/supabase';
 
 /**
  * =============================================================================
  * MEDITRACK RATE LIMITER ARCHITECTURE
  * =============================================================================
- * DESIGN & LIMITATION NOTICE:
+ * Default store (`MemoryRateLimitStore`):
+ *   Zero-dependency in-process counters suitable for local execution and
+ *   single-instance deployments.
  *
- * The default `MemoryRateLimitStore` maintains counters in-process memory.
- * This is optimal, zero-dependency and sufficient for:
- *   1. Local execution & demonstrations
- *   2. Single-container / single-dyno production deployments
- *
- * ARCHITECTURAL LIMITATION:
- * In a distributed, multi-instance horizontal cluster (e.g. Kubernetes with
- * multiple pods or multi-node serverless), each instance maintains its own
- * in-memory map. A malicious client could round-robin between pods to multiply
- * its request threshold.
- *
- * For clustered enterprise deployments, implement `IRateLimitStore` backed by
- * Redis, Memcached, or PostgreSQL advisory counters without modifying controller logic.
+ * Multi-instance store (`PostgresRateLimitStore`):
+ *   Set `RATE_LIMIT_STORE=postgres` after applying migration 010 to enforce
+ *   atomic shared counters across multiple backend instances using the
+ *   `service_role`-only `consume_rate_limit_atomic` RPC backed by
+ *   `public.rate_limit_buckets` (RLS default-deny). Requires no external Redis
+ *   credentials.
  * =============================================================================
  */
 
@@ -96,6 +92,55 @@ export class MemoryRateLimitStore implements IRateLimitStore {
 }
 
 /**
+ * Multi-instance PostgreSQL rate-limit store using migration 010's
+ * `consume_rate_limit_atomic` RPC. Fails closed if the RPC is unavailable.
+ */
+export class PostgresRateLimitStore implements IRateLimitStore {
+  private client: any;
+
+  constructor(client?: any) {
+    this.client = client || supabaseAdmin;
+  }
+
+  async get(_key: string): Promise<RateLimitRecord | undefined> {
+    return undefined;
+  }
+
+  async increment(key: string, windowMs: number): Promise<RateLimitRecord> {
+    const safeKey = String(key || 'unknown').slice(0, 512);
+    const { data, error } = await this.client.rpc('consume_rate_limit_atomic', {
+      p_bucket_key: safeKey,
+      p_window_ms: Math.max(1000, Math.floor(windowMs)),
+    });
+
+    if (error || !data) {
+      const msg = String(error?.message || 'Rate-limit RPC failed');
+      const err: any = new Error(
+        error?.code === 'PGRST202' || msg.includes('consume_rate_limit_atomic')
+          ? 'PostgreSQL rate-limit RPC is unavailable until migration 010 is applied.'
+          : `Rate-limit store error: ${msg}`
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      count: Number(row?.request_count ?? 1),
+      resetTime: Number(row?.reset_at_ms ?? Date.now() + windowMs),
+    };
+  }
+}
+
+function createConfiguredStore(): IRateLimitStore {
+  const mode = String(process.env.RATE_LIMIT_STORE || 'memory').trim().toLowerCase();
+  if (mode === 'postgres') {
+    return new PostgresRateLimitStore();
+  }
+  return new MemoryRateLimitStore();
+}
+
+/**
  * Resolves client IP address safely without trusting unvalidated proxy headers.
  */
 export function getClientIp(req: Request): string {
@@ -115,31 +160,39 @@ export function createRateLimiter(options: {
   store?: IRateLimitStore;
   keyGenerator?: (req: Request) => string;
 }) {
-  const store = options.store || new MemoryRateLimitStore();
+  const store = options.store || createConfiguredStore();
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    const ip = getClientIp(req);
-    const key = options.keyGenerator ? options.keyGenerator(req) : `${req.baseUrl || req.path}_${ip}`;
-    const now = Date.now();
+    try {
+      const ip = getClientIp(req);
+      const key = options.keyGenerator ? options.keyGenerator(req) : `${req.baseUrl || req.path}_${ip}`;
+      const now = Date.now();
 
-    const record = await store.increment(key, options.windowMs);
+      const record = await store.increment(key, options.windowMs);
 
-    res.setHeader('X-RateLimit-Limit', options.maxRequests);
+      res.setHeader('X-RateLimit-Limit', options.maxRequests);
 
-    if (record.count > options.maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((record.resetTime - now) / 1000));
-      res.setHeader('Retry-After', retryAfterSec);
-      res.setHeader('X-RateLimit-Remaining', 0);
-      res.status(429).json({
+      if (record.count > options.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((record.resetTime - now) / 1000));
+        res.setHeader('Retry-After', retryAfterSec);
+        res.setHeader('X-RateLimit-Remaining', 0);
+        res.status(429).json({
+          success: false,
+          error: options.message || 'Too many requests. Please try again later.',
+          retryAfter: retryAfterSec,
+        });
+        return;
+      }
+
+      res.setHeader('X-RateLimit-Remaining', Math.max(0, options.maxRequests - record.count));
+      next();
+    } catch (err: any) {
+      console.error('[RateLimiter] Store error:', err?.message || err);
+      res.status(err?.statusCode || 503).json({
         success: false,
-        error: options.message || 'Too many requests. Please try again later.',
-        retryAfter: retryAfterSec,
+        error: 'Rate limiting service is temporarily unavailable. Please retry shortly.',
       });
-      return;
     }
-
-    res.setHeader('X-RateLimit-Remaining', Math.max(0, options.maxRequests - record.count));
-    next();
   };
 }
 

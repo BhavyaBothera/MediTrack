@@ -27,9 +27,9 @@ export const calendarPage = {
           <div class="calendar-header">
             <h3 id="cal-month-title" style="font-size:17px; font-weight:700;">—</h3>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button type="button" id="btn-cal-prev" class="btn btn-secondary btn-sm">Prev</button>
+              <button type="button" id="btn-cal-prev" class="btn btn-secondary btn-sm" aria-label="Previous month">Prev</button>
               <button type="button" id="btn-cal-today" class="btn btn-secondary btn-sm">Today</button>
-              <button type="button" id="btn-cal-next" class="btn btn-secondary btn-sm">Next</button>
+              <button type="button" id="btn-cal-next" class="btn btn-secondary btn-sm" aria-label="Next month">Next</button>
             </div>
           </div>
 
@@ -101,14 +101,23 @@ export const calendarPage = {
     const endStr = `${this.currentYear}-${mm}-${String(lastDay).padStart(2, '0')}`;
     const patientId = api.getActivePatientId();
 
+    if (!patientId) {
+      grid.innerHTML = `<div style="grid-column:1 / -1; padding:18px;">${renderEmptyState({
+        iconName: 'users',
+        title: 'No Patient Selected',
+        description: 'Select an authorized patient under Patients to inspect calendar history.',
+        actionsHtml: '<a href="#patients" class="btn btn-primary btn-sm">Open Patients</a>',
+      })}</div>`;
+      this.loadDateDetails(this.selectedDateStr, []);
+      return;
+    }
+
     let monthDoses = [];
-    if (patientId) {
-      try {
-        const res = await api.get('/doses/history', { patientId, startDate: startStr, endDate: endStr, limit: 250 });
-        monthDoses = res.history || [];
-      } catch (err) {
-        window.app?.showToast(err.message, 'error');
-      }
+    try {
+      const res = await api.get('/doses/history', { patientId, startDate: startStr, endDate: endStr, limit: 250 });
+      monthDoses = res.history || [];
+    } catch (err) {
+      window.app?.showToast(err.message, 'error');
     }
 
     const dosesByDate = {};
@@ -134,8 +143,12 @@ export const calendarPage = {
       if (dayDoses.some(d => d.status === 'pending')) dots.push('<span class="cal-dot yellow" title="Pending"></span>');
       if (dayDoses.some(d => d.status === 'overdue' || d.caretaker_alert_sent)) dots.push('<span class="cal-dot orange" title="Overdue"></span>');
 
-      const cell = document.createElement('div');
+      const cell = document.createElement('button');
+      cell.type = 'button';
       cell.className = `calendar-cell ${dayStr === this.selectedDateStr ? 'is-selected' : ''}`;
+      cell.setAttribute('aria-label', `${dayStr}, ${dayDoses.length} dose record${dayDoses.length === 1 ? '' : 's'}`);
+      cell.style.font = 'inherit';
+      cell.style.textAlign = 'left';
       cell.innerHTML = `
         <span class="calendar-date-num">${day}</span>
         <div class="calendar-pills">${dots.join('')}</div>

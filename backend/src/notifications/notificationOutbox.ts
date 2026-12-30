@@ -459,6 +459,7 @@ export class NotificationOutbox {
         )
       `)
       .eq('status', 'pending')
+      .is('delivered_at', null)
       .limit(limit);
 
     if (error || !pendingLogs || pendingLogs.length === 0) {
@@ -529,7 +530,10 @@ export class NotificationOutbox {
     for (const job of claimed) {
       const provider = providers.get(job.channel);
       if (!provider) {
-        console.warn(`[NotificationOutbox] No provider registered for channel ${job.channel}`);
+        const msg = `No provider registered for channel ${job.channel}`;
+        console.warn(`[NotificationOutbox] ${msg} (job ${job.id})`);
+        await this.markMissingProviderFailure(job, msg);
+        failed++;
         continue;
       }
 
@@ -539,7 +543,7 @@ export class NotificationOutbox {
           .from('notification_preferences')
           .select('push_subscription')
           .eq('user_id', job.notification.recipient_id)
-          .single();
+          .maybeSingle();
         pushSubscription = prefs?.push_subscription;
       }
 
@@ -588,7 +592,8 @@ export class NotificationOutbox {
         )
       `)
       .eq('notification_id', notificationId)
-      .eq('status', 'pending');
+      .eq('status', 'pending')
+      .is('delivered_at', null);
 
     if (error) {
       return { processed: 0, successful: 0, failed: 0, error: error.message };
@@ -630,7 +635,14 @@ export class NotificationOutbox {
       if (claimErr || !claimed || claimed.length === 0) continue;
 
       const provider = providers.get(log.channel);
-      if (!provider) continue;
+      if (!provider) {
+        const msg = `No provider registered for channel ${log.channel}`;
+        console.warn(`[NotificationOutbox] ${msg} (job ${log.id})`);
+        await this.markMissingProviderFailure({ ...log, provider_response: updatedMeta }, msg);
+        processed++;
+        failed++;
+        continue;
+      }
 
       processed++;
       const res = await this.executeJob({ ...log, provider_response: updatedMeta }, provider);
@@ -639,6 +651,60 @@ export class NotificationOutbox {
     }
 
     return { processed, successful, failed };
+  }
+
+  /**
+   * Releases a claimed job when no provider is registered for its channel so it is
+   * never stranded in 'processing' indefinitely. Preserves claim-token fencing.
+   */
+  private async markMissingProviderFailure(job: any, errorMessage: string): Promise<void> {
+    const meta = (job.provider_response || {}) as OutboxMetadata;
+    const attempts = (meta.attempts || 0) + 1;
+    const maxAttempts = meta.max_attempts || 3;
+    const canRetry = attempts < maxAttempts;
+    const backoffMs = Math.min(30000 * Math.pow(2, Math.max(0, attempts - 1)), 300000);
+    const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+    const trustedSyntheticFlags = this.preserveTrustedSyntheticMetadata(meta, job.notification_id);
+
+    const updatedMeta: OutboxMetadata = {
+      ...meta,
+      outbox_state: canRetry ? 'retry_scheduled' : 'dead_letter',
+      attempts,
+      last_error: errorMessage,
+      ...(canRetry ? { next_retry_at: nextRetryAt } : {}),
+      ...trustedSyntheticFlags,
+    };
+
+    let updateQuery = this.client
+      .from('notification_delivery_logs')
+      .update({
+        status: canRetry ? 'pending' : 'failed',
+        attempts,
+        provider_response: updatedMeta,
+        error_message: canRetry
+          ? errorMessage
+          : `Dead Letter: Exhausted ${attempts} attempts. Last error: ${errorMessage}`,
+      })
+      .eq('id', job.id)
+      .eq('status', 'pending');
+
+    if (meta.claim_token) {
+      updateQuery = updateQuery.contains('provider_response', {
+        claim_token: meta.claim_token,
+        worker_id: this.workerId,
+        outbox_state: 'processing',
+      });
+    }
+
+    const { error: updateErr } = await updateQuery.select('id');
+    if (updateErr) {
+      console.error(`[NotificationOutbox] Failed marking missing provider state for job ${job.id}:`, updateErr.message);
+      return;
+    }
+
+    await reconcileNotificationAggregateStatus(this.client, job.notification_id, {
+      intendedChannels: meta.intended_channels,
+    });
   }
 
   /**

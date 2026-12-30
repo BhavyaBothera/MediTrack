@@ -165,15 +165,16 @@ if (require.main === module) {
   });
 
   // Graceful Shutdown
-  process.on('SIGTERM', () => {
-    console.log('SIGTERM signal received: closing HTTP server');
-    server.close(() => console.log('HTTP server closed'));
-  });
+  const shutdown = (signal: string) => {
+    console.log(`${signal} signal received: stopping scheduler and closing HTTP server`);
+    medicationScheduler.stop();
+    server.close(() => {
+      console.log('HTTP server closed');
+    });
+  };
 
-  process.on('SIGINT', () => {
-    console.log('SIGINT signal received: closing HTTP server');
-    server.close(() => console.log('HTTP server closed'));
-  });
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 export default app;
