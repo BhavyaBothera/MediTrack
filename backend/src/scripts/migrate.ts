@@ -1,9 +1,17 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { assertSafeExecutionEnvironment, extractProjectRef } from '../utils/environmentGuard';
+import {
+  assertSafeExecutionEnvironment,
+  extractProjectRef,
+  getProductionProjectRefs,
+} from '../utils/environmentGuard';
 import { loadBackendEnv } from '../config/loadEnv';
 import {
+  MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1,
+  MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2,
+  assertSessionAffinityConnection,
+  parseConnectionString,
   resolveDatabaseConfig,
   createPostgresClient,
   DatabaseTargetOptions,
@@ -113,10 +121,599 @@ export function formatMigration005PreflightError(report: Migration005PreflightRe
   );
 }
 
+export type MigrationExecutionMode = 'migration_write' | 'read_only_audit';
+
+/**
+ * Centralized environment, authorization, production-target, and execution-mode
+ * guard enforced at EVERY exported migration-runner function boundary (not only
+ * CLI entry points). Caller-supplied booleans/flags are never accepted as
+ * authorization overrides.
+ */
+export function assertMigrationExecutionGuard(
+  mode: MigrationExecutionMode,
+  operationName: string
+): void {
+  assertSafeExecutionEnvironment(operationName);
+
+  if (mode === 'migration_write' && process.env.MEDITRACK_READ_ONLY_AUDIT === 'true') {
+    throw new Error(
+      `[MODE REJECTION] Operation "${operationName}" requires migration_write mode, ` +
+        `but MEDITRACK_READ_ONLY_AUDIT=true restricts this process to read-only audits.`
+    );
+  }
+}
+
+/**
+ * Inspects optional connection metadata attached to a `pg.Client` (or mock
+ * carrying `host`/`port`/`user`/`connectionParameters`/`connectionString`) to
+ * fail closed against production targets, project mismatches, and transaction
+ * poolers that break session-level advisory locks.
+ */
+export function assertClientConnectionBoundary(
+  client: any,
+  mode: MigrationExecutionMode,
+  operationName: string
+): void {
+  if (!client || typeof client.query !== 'function') {
+    throw new Error(
+      `[CONFIGURATION REJECTION] Operation "${operationName}" requires a PostgreSQL client with a query() method.`
+    );
+  }
+
+  const connParams = client.connectionParameters || {};
+  const rawConnStr = String(client.connectionString ?? connParams.connectionString ?? '').trim();
+  let parsedUrlMeta:
+    | { host: string; port: number; user: string; poolMode: string; pgbouncer: boolean }
+    | undefined;
+  if (rawConnStr) {
+    const parsed = parseConnectionString(rawConnStr);
+    parsedUrlMeta = {
+      host: parsed.host,
+      port: parsed.port,
+      user: parsed.user,
+      poolMode: parsed.poolMode,
+      pgbouncer: parsed.pgbouncer,
+    };
+  }
+
+  const host = String(client.host ?? connParams.host ?? parsedUrlMeta?.host ?? '').trim();
+  const user = String(client.user ?? connParams.user ?? parsedUrlMeta?.user ?? '').trim();
+  const rawPort = client.port ?? connParams.port ?? parsedUrlMeta?.port;
+  const poolMode = String(
+    client.poolMode ?? connParams.poolMode ?? parsedUrlMeta?.poolMode ?? ''
+  ).trim();
+  const pgbouncer =
+    client.pgbouncer ?? connParams.pgbouncer ?? parsedUrlMeta?.pgbouncer;
+
+  const normalizedHost = host.toLowerCase();
+  const normalizedUser = user.toLowerCase();
+
+  if (normalizedHost && ['localhost', '127.0.0.1', '::1'].includes(normalizedHost)) {
+    throw new Error(
+      `[DATABASE TARGET REJECTION] Operation "${operationName}" rejected localhost/loopback client host "${host}".`
+    );
+  }
+
+  const prodRefs = getProductionProjectRefs();
+  for (const prodRef of prodRefs) {
+    if (
+      (normalizedHost && normalizedHost.includes(prodRef)) ||
+      (normalizedUser && normalizedUser.includes(prodRef))
+    ) {
+      throw new Error(
+        `[CRITICAL DATABASE GUARD REJECTION] Operation "${operationName}" rejected client targeting production reference "${prodRef}".`
+      );
+    }
+  }
+
+  const approvedRefs = (process.env.APPROVED_TEST_PROJECT_REF || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (normalizedHost) {
+    const directMatch = normalizedHost.match(/^db\.([a-z0-9_-]+)\.supabase\.co$/);
+    const poolerMatch = normalizedHost.match(/^([a-z0-9_-]+)\.pooler\.supabase\.com$/);
+    const isSharedPooler = /^aws-[a-z0-9-]+\.pooler\.supabase\.com$/.test(normalizedHost);
+    const refFromHost = directMatch ? directMatch[1] : !isSharedPooler && poolerMatch ? poolerMatch[1] : '';
+
+    if (refFromHost && approvedRefs.length > 0 && !approvedRefs.includes(refFromHost)) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Operation "${operationName}" rejected client host "${host}" (project "${refFromHost}" != approved [${approvedRefs.join(', ')}]).`
+      );
+    }
+
+    if (isSharedPooler && normalizedUser) {
+      const userParts = normalizedUser.split('.');
+      if (userParts.length !== 2 || !userParts[0] || !userParts[1]) {
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Operation "${operationName}" requires project-qualified username (postgres.<ref>) on shared pooler "${host}".`
+        );
+      }
+      if (approvedRefs.length > 0 && !approvedRefs.includes(userParts[1])) {
+        throw new Error(
+          `[DATABASE TARGET MISMATCH] Operation "${operationName}" rejected shared-pooler user project "${userParts[1]}" (expected [${approvedRefs.join(', ')}]).`
+        );
+      }
+    }
+  } else if (normalizedUser) {
+    const userParts = normalizedUser.split('.');
+    if (userParts.length === 2 && userParts[1] && approvedRefs.length > 0 && !approvedRefs.includes(userParts[1])) {
+      throw new Error(
+        `[DATABASE TARGET MISMATCH] Operation "${operationName}" rejected client user project "${userParts[1]}" (expected [${approvedRefs.join(', ')}]).`
+      );
+    }
+  }
+
+  if (
+    mode === 'migration_write' &&
+    (host ||
+      rawPort !== undefined ||
+      poolMode ||
+      pgbouncer !== undefined ||
+      process.env.DB_POOL_MODE ||
+      process.env.PGPOOLMODE ||
+      process.env.DB_PGBOUNCER)
+  ) {
+    assertSessionAffinityConnection(
+      {
+        host: host || undefined,
+        port: rawPort,
+        poolMode: poolMode || undefined,
+        pgbouncer: pgbouncer ?? (String(process.env.DB_PGBOUNCER || '').trim().toLowerCase() === 'true' ? true : undefined),
+      },
+      operationName
+    );
+  }
+}
+
+export type MigrationLedgerIssueSeverity = 'error' | 'warning';
+
+export type MigrationLedgerIssueCode =
+  | 'INVALID_LOCAL_FILENAME'
+  | 'INVALID_LOCAL_VERSION'
+  | 'DUPLICATE_LOCAL_VERSION'
+  | 'DUPLICATE_LOCAL_FILENAME'
+  | 'INVALID_REMOTE_VERSION'
+  | 'INVALID_REMOTE_NAME'
+  | 'DUPLICATE_REMOTE_VERSION'
+  | 'DUPLICATE_REMOTE_FILENAME'
+  | 'ORPHANED_REMOTE_LEDGER_ENTRY'
+  | 'FILENAME_MISMATCH'
+  | 'CHECKSUM_INVALID'
+  | 'CHECKSUM_MISMATCH'
+  | 'MISSING_REMOTE_RECORD';
+
+export interface MigrationLedgerIssue {
+  code: MigrationLedgerIssueCode;
+  severity: MigrationLedgerIssueSeverity;
+  version: string;
+  localFile?: string;
+  remoteFile?: string;
+  storedChecksum?: string;
+  localChecksum?: string;
+  message: string;
+}
+
+export interface LocalMigrationFileEntry {
+  version: string;
+  file: string;
+  checksum: string;
+  content: string;
+}
+
+export interface MigrationLedgerVerificationResult {
+  issues: MigrationLedgerIssue[];
+  blockingErrors: MigrationLedgerIssue[];
+  warnings: MigrationLedgerIssue[];
+  pendingLocalFiles: LocalMigrationFileEntry[];
+  matchedVersions: string[];
+  comparisons: RemoteSchemaComparisonEntry[];
+}
+
+const MIGRATION_FILENAME_REGEX = /^([0-9]+)_([A-Za-z0-9][A-Za-z0-9._-]*)\.sql$/;
+const NUMERIC_VERSION_REGEX = /^[0-9]+$/;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+function canonicalizeNumericVersion(version: string): string {
+  return String(version || '').trim().replace(/^0+(?=\d)/, '');
+}
+
+function compareCanonicalNumericVersions(a: string, b: string): number {
+  const ca = canonicalizeNumericVersion(a);
+  const cb = canonicalizeNumericVersion(b);
+  if (ca.length !== cb.length) return ca.length - cb.length;
+  return ca.localeCompare(cb);
+}
+
+/**
+ * Pure, non-destructive verification comparing local migration files against
+ * raw remote `public.schema_migrations` rows. Explicitly classifies every
+ * mismatch, duplicate, malformed version/name, orphan row, hash error, and
+ * out-of-order historical gap without deleting or rewriting any entry.
+ */
+export function verifyMigrationLedgerState(
+  localEntries: LocalMigrationFileEntry[],
+  remoteRows: AppliedMigration[],
+  options: { schemaMigrationsExists: boolean }
+): MigrationLedgerVerificationResult {
+  const issues: MigrationLedgerIssue[] = [];
+  const localByCanonical = new Map<string, LocalMigrationFileEntry>();
+  const localFilenamesSeen = new Set<string>();
+  const validLocalEntries: LocalMigrationFileEntry[] = [];
+
+  for (const entry of localEntries) {
+    const file = String(entry.file || '').trim();
+    const version = String(entry.version || '').trim();
+    const fileMatch = file.match(MIGRATION_FILENAME_REGEX);
+
+    if (!fileMatch) {
+      issues.push({
+        code: 'INVALID_LOCAL_FILENAME',
+        severity: 'error',
+        version: version || file,
+        localFile: file,
+        localChecksum: entry.checksum,
+        message: `[MIGRATION LEDGER INVALID] Invalid local migration filename "${file}". Expected "<digits>_<name>.sql".`,
+      });
+      continue;
+    }
+
+    if (!NUMERIC_VERSION_REGEX.test(version) || canonicalizeNumericVersion(version) !== canonicalizeNumericVersion(fileMatch[1])) {
+      issues.push({
+        code: 'INVALID_LOCAL_VERSION',
+        severity: 'error',
+        version,
+        localFile: file,
+        localChecksum: entry.checksum,
+        message: `[MIGRATION LEDGER INVALID] Invalid local migration version "${version}" for file "${file}".`,
+      });
+      continue;
+    }
+
+    const lowerFile = file.toLowerCase();
+    if (localFilenamesSeen.has(lowerFile)) {
+      issues.push({
+        code: 'DUPLICATE_LOCAL_FILENAME',
+        severity: 'error',
+        version,
+        localFile: file,
+        localChecksum: entry.checksum,
+        message: `[MIGRATION LEDGER INVALID] Duplicate local migration filename "${file}".`,
+      });
+      continue;
+    }
+    localFilenamesSeen.add(lowerFile);
+
+    const canonical = canonicalizeNumericVersion(version);
+    const existingLocal = localByCanonical.get(canonical);
+    if (existingLocal) {
+      issues.push({
+        code: 'DUPLICATE_LOCAL_VERSION',
+        severity: 'error',
+        version,
+        localFile: file,
+        remoteFile: existingLocal.file,
+        localChecksum: entry.checksum,
+        message: `[MIGRATION LEDGER INVALID] Duplicate local migration version "${version}" shared by "${existingLocal.file}" and "${file}".`,
+      });
+      continue;
+    }
+
+    localByCanonical.set(canonical, entry);
+    validLocalEntries.push(entry);
+  }
+
+  validLocalEntries.sort((a, b) => compareCanonicalNumericVersions(a.version, b.version));
+
+  const remoteByCanonical = new Map<string, AppliedMigration>();
+  const remoteFilenamesSeen = new Set<string>();
+  const validRemoteEntries: Array<{ canonical: string; row: AppliedMigration }> = [];
+  let maxAppliedCanonical: string | null = null;
+
+  if (options.schemaMigrationsExists) {
+    for (const row of remoteRows) {
+      const version = String(row.version ?? '').trim();
+      const name = String(row.name ?? '').trim();
+      const rawChecksum = row.checksum === undefined || row.checksum === null ? '' : String(row.checksum);
+
+      if (!version || !NUMERIC_VERSION_REGEX.test(version)) {
+        issues.push({
+          code: 'INVALID_REMOTE_VERSION',
+          severity: 'error',
+          version: version || '<empty>',
+          remoteFile: name || undefined,
+          storedChecksum: rawChecksum,
+          message: `[MIGRATION LEDGER INVALID] Remote schema_migrations row has invalid version "${version}" (name="${name}").`,
+        });
+        continue;
+      }
+
+      const nameMatch = name.match(MIGRATION_FILENAME_REGEX);
+      if (!nameMatch || canonicalizeNumericVersion(nameMatch[1]) !== canonicalizeNumericVersion(version)) {
+        issues.push({
+          code: 'INVALID_REMOTE_NAME',
+          severity: 'error',
+          version,
+          remoteFile: name || '<empty>',
+          storedChecksum: rawChecksum,
+          message: `[MIGRATION LEDGER INVALID] Remote schema_migrations version "${version}" has invalid or mismatched filename "${name}".`,
+        });
+        continue;
+      }
+
+      const lowerName = name.toLowerCase();
+      if (remoteFilenamesSeen.has(lowerName)) {
+        issues.push({
+          code: 'DUPLICATE_REMOTE_FILENAME',
+          severity: 'error',
+          version,
+          remoteFile: name,
+          storedChecksum: rawChecksum,
+          message: `[MIGRATION LEDGER INVALID] Duplicate remote schema_migrations filename "${name}".`,
+        });
+        continue;
+      }
+      remoteFilenamesSeen.add(lowerName);
+
+      const canonical = canonicalizeNumericVersion(version);
+      if (remoteByCanonical.has(canonical)) {
+        const first = remoteByCanonical.get(canonical)!;
+        issues.push({
+          code: 'DUPLICATE_REMOTE_VERSION',
+          severity: 'error',
+          version,
+          remoteFile: name,
+          localFile: first.name,
+          storedChecksum: rawChecksum,
+          message: `[MIGRATION LEDGER INVALID] Duplicate remote schema_migrations version "${version}" (rows "${first.name}" and "${name}").`,
+        });
+        continue;
+      }
+
+      remoteByCanonical.set(canonical, {
+        ...row,
+        version,
+        name,
+        checksum: rawChecksum,
+      });
+      validRemoteEntries.push({ canonical, row: remoteByCanonical.get(canonical)! });
+
+      if (maxAppliedCanonical === null || compareCanonicalNumericVersions(canonical, maxAppliedCanonical) > 0) {
+        maxAppliedCanonical = canonical;
+      }
+    }
+  }
+
+  const comparisons: RemoteSchemaComparisonEntry[] = [];
+  const pendingLocalFiles: LocalMigrationFileEntry[] = [];
+  const matchedVersions: string[] = [];
+
+  for (const local of validLocalEntries) {
+    const canonical = canonicalizeNumericVersion(local.version);
+
+    if (!options.schemaMigrationsExists) {
+      comparisons.push({
+        version: local.version,
+        file: local.file,
+        localSha256: local.checksum,
+        remoteChecksum: null,
+        appliedAt: null,
+        status: 'SCHEMA_MIGRATIONS_ABSENT',
+      });
+      pendingLocalFiles.push(local);
+      continue;
+    }
+
+    const remote = remoteByCanonical.get(canonical);
+    if (!remote) {
+      const isOutOfOrderGap =
+        maxAppliedCanonical !== null &&
+        compareCanonicalNumericVersions(canonical, maxAppliedCanonical) < 0;
+
+      issues.push({
+        code: 'MISSING_REMOTE_RECORD',
+        severity: isOutOfOrderGap ? 'error' : 'warning',
+        version: local.version,
+        localFile: local.file,
+        localChecksum: local.checksum,
+        message: isOutOfOrderGap
+          ? `[MIGRATION LEDGER DRIFT] Out-of-order gap: local migration "${local.version}" (${local.file}) is missing from schema_migrations while higher version "${maxAppliedCanonical}" is already applied.`
+          : `Pending local migration "${local.version}" (${local.file}) is not yet recorded in schema_migrations.`,
+      });
+
+      comparisons.push({
+        version: local.version,
+        file: local.file,
+        localSha256: local.checksum,
+        remoteChecksum: null,
+        appliedAt: null,
+        status: 'MISSING_REMOTE_RECORD',
+      });
+      if (!isOutOfOrderGap) {
+        pendingLocalFiles.push(local);
+      }
+      continue;
+    }
+
+    const storedChecksum = remote.checksum.trim().toLowerCase();
+    const localChecksum = local.checksum.trim().toLowerCase();
+
+    let checksumError = false;
+    if (!storedChecksum) {
+      checksumError = true;
+      issues.push({
+        code: 'CHECKSUM_INVALID',
+        severity: 'error',
+        version: local.version,
+        localFile: local.file,
+        remoteFile: remote.name,
+        storedChecksum: remote.checksum,
+        localChecksum: local.checksum,
+        message: `[MIGRATION CHECKSUM INVALID] Migration version "${local.version}" (${local.file}) has a missing or empty checksum in schema_migrations! Historical migrations must have verifiable SHA-256 checksums.`,
+      });
+    } else if (!SHA256_HEX_REGEX.test(storedChecksum)) {
+      checksumError = true;
+      issues.push({
+        code: 'CHECKSUM_INVALID',
+        severity: 'error',
+        version: local.version,
+        localFile: local.file,
+        remoteFile: remote.name,
+        storedChecksum: remote.checksum,
+        localChecksum: local.checksum,
+        message: `[MIGRATION CHECKSUM INVALID] Migration version "${local.version}" (${local.file}) has a malformed checksum "${remote.checksum}" in schema_migrations! Expected a 64-character hexadecimal SHA-256 hash.`,
+      });
+    } else if (storedChecksum !== localChecksum) {
+      checksumError = true;
+      issues.push({
+        code: 'CHECKSUM_MISMATCH',
+        severity: 'error',
+        version: local.version,
+        localFile: local.file,
+        remoteFile: remote.name,
+        storedChecksum: remote.checksum,
+        localChecksum: local.checksum,
+        message: `[MIGRATION CHECKSUM MISMATCH] Migration version "${local.version}" (${local.file}) has been modified since it was applied! Stored checksum: ${remote.checksum}, current file checksum: ${local.checksum}. Historical migrations must be immutable.`,
+      });
+    }
+
+    const filenameMismatch = remote.name !== local.file;
+    if (filenameMismatch) {
+      issues.push({
+        code: 'FILENAME_MISMATCH',
+        severity: 'error',
+        version: local.version,
+        localFile: local.file,
+        remoteFile: remote.name,
+        storedChecksum: remote.checksum,
+        localChecksum: local.checksum,
+        message: `[MIGRATION LEDGER DRIFT] Filename mismatch for version "${local.version}": schema_migrations records "${remote.name}", local file is "${local.file}".`,
+      });
+    }
+
+    if (checksumError) {
+      comparisons.push({
+        version: local.version,
+        file: local.file,
+        localSha256: local.checksum,
+        remoteChecksum: remote.checksum,
+        appliedAt: remote.applied_at,
+        status: !storedChecksum || !SHA256_HEX_REGEX.test(storedChecksum) ? 'INVALID_CHECKSUM' : 'MISMATCH',
+      });
+    } else if (filenameMismatch) {
+      comparisons.push({
+        version: local.version,
+        file: local.file,
+        localSha256: local.checksum,
+        remoteChecksum: remote.checksum,
+        appliedAt: remote.applied_at,
+        status: 'FILENAME_MISMATCH',
+      });
+    } else {
+      comparisons.push({
+        version: local.version,
+        file: local.file,
+        localSha256: local.checksum,
+        remoteChecksum: remote.checksum,
+        appliedAt: remote.applied_at,
+        status: 'MATCH',
+      });
+      matchedVersions.push(local.version);
+    }
+  }
+
+  // Flag orphaned remote ledger rows missing from local migrations directory
+  if (options.schemaMigrationsExists) {
+    for (const { canonical, row } of validRemoteEntries) {
+      if (!localByCanonical.has(canonical)) {
+        issues.push({
+          code: 'ORPHANED_REMOTE_LEDGER_ENTRY',
+          severity: 'error',
+          version: row.version,
+          remoteFile: row.name,
+          storedChecksum: row.checksum,
+          message: `[MIGRATION LEDGER DRIFT] Orphaned remote ledger entry: version "${row.version}" (${row.name}) exists in schema_migrations but no matching local migration file was found.`,
+        });
+        comparisons.push({
+          version: row.version,
+          file: row.name,
+          localSha256: '',
+          remoteChecksum: row.checksum,
+          appliedAt: row.applied_at,
+          status: 'ORPHANED_REMOTE_ENTRY',
+        });
+      }
+    }
+
+    for (const iss of issues) {
+      if (
+        iss.code === 'INVALID_REMOTE_VERSION' ||
+        iss.code === 'INVALID_REMOTE_NAME' ||
+        iss.code === 'DUPLICATE_REMOTE_VERSION' ||
+        iss.code === 'DUPLICATE_REMOTE_FILENAME'
+      ) {
+        comparisons.push({
+          version: iss.version,
+          file: iss.remoteFile || iss.localFile || '',
+          localSha256: iss.localChecksum || '',
+          remoteChecksum: iss.storedChecksum ?? null,
+          appliedAt: null,
+          status:
+            iss.code === 'DUPLICATE_REMOTE_VERSION' || iss.code === 'DUPLICATE_REMOTE_FILENAME'
+              ? 'DUPLICATE_ENTRY'
+              : 'INVALID_REMOTE_ENTRY',
+        });
+      }
+    }
+  }
+
+  const blockingErrors = issues.filter(i => i.severity === 'error');
+  const warnings = issues.filter(i => i.severity === 'warning');
+
+  return {
+    issues,
+    blockingErrors,
+    warnings,
+    pendingLocalFiles,
+    matchedVersions,
+    comparisons,
+  };
+}
+
+export function formatMigrationLedgerBlockingError(
+  verification: MigrationLedgerVerificationResult
+): string {
+  return verification.blockingErrors.map(e => e.message).join(' | ');
+}
+
+function readLocalMigrationEntries(migrationsDir: string): LocalMigrationFileEntry[] {
+  if (!fs.existsSync(migrationsDir)) {
+    throw new Error(`Migrations directory does not exist: ${migrationsDir}`);
+  }
+
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter(f => f.endsWith('.sql'))
+    .sort();
+
+  const entries: LocalMigrationFileEntry[] = [];
+  for (const file of files) {
+    const versionMatch = file.match(/^([0-9]+)/);
+    const version = versionMatch ? versionMatch[1] : '';
+    const fullPath = path.join(migrationsDir, file);
+    const content = fs.readFileSync(fullPath, 'utf-8');
+    assertNonDestructiveSql(content, file);
+    const checksum = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
+    entries.push({ version, file, checksum, content });
+  }
+  return entries;
+}
+
 /**
  * Read-only PostgreSQL duplicate preflight before applying migration 005 (`uq_deliv_logs_notif_channel`).
  */
-export async function inspectMigration005DuplicatePreflightPg(
+async function inspectMigration005DuplicatePreflightPgInternal(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<Migration005PreflightReport> {
   const regRes = await client.query(
@@ -161,14 +758,30 @@ export async function inspectMigration005DuplicatePreflightPg(
   };
 }
 
-export async function assertMigration005PreflightCleanPg(
+export async function inspectMigration005DuplicatePreflightPg(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<Migration005PreflightReport> {
-  const report = await inspectMigration005DuplicatePreflightPg(client);
+  assertMigrationExecutionGuard('read_only_audit', 'inspectMigration005DuplicatePreflightPg');
+  assertClientConnectionBoundary(client, 'read_only_audit', 'inspectMigration005DuplicatePreflightPg');
+  return inspectMigration005DuplicatePreflightPgInternal(client);
+}
+
+async function assertMigration005PreflightCleanPgInternal(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<Migration005PreflightReport> {
+  const report = await inspectMigration005DuplicatePreflightPgInternal(client);
   if (!report.clean) {
     throw new Error(formatMigration005PreflightError(report));
   }
   return report;
+}
+
+export async function assertMigration005PreflightCleanPg(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<Migration005PreflightReport> {
+  assertMigrationExecutionGuard('read_only_audit', 'assertMigration005PreflightCleanPg');
+  assertClientConnectionBoundary(client, 'read_only_audit', 'assertMigration005PreflightCleanPg');
+  return assertMigration005PreflightCleanPgInternal(client);
 }
 
 /**
@@ -244,20 +857,17 @@ export function assertNonDestructiveSql(sql: string, filename: string = 'migrati
 }
 
 /**
- * Fixed, application-wide PostgreSQL advisory lock key for the migration runner.
+ * Single canonical PostgreSQL advisory lock key pair aliased from config/database.ts.
  *
- * The runner takes the SESSION-level lock `pg_try_advisory_lock(472026, 2)`.
- * It is deliberately NOT the transaction-level variant:
- *   - The runner opens a separate transaction per migration file.
- *   - A transaction-level lock (`pg_advisory_xact_lock`) would be released by the
- *     COMMIT after each migration file, so a second runner could enter between
- *     files and interleave DDL.
- *   - A session-level lock stays held until `pg_advisory_unlock`, session end, or
- *     connection loss, so it cannot be released prematurely by COMMIT/ROLLBACK.
- * The key pair (472026, 2) is distinct from baseline ledger repair (472026, 1).
+ * The runner takes the SESSION-level lock `pg_try_advisory_lock(k1, k2)` because
+ * it executes a separate transaction per migration file (a transaction-level lock
+ * would release prematurely on per-migration COMMIT). Baseline ledger repair
+ * takes `pg_advisory_xact_lock(k1, k2)` on the EXACT SAME key pair inside its
+ * single transaction. Because session- and transaction-level advisory locks share
+ * PostgreSQL's advisory lock namespace, both runners mutually exclude each other.
  */
-export const MIGRATION_ADVISORY_LOCK_KEY1 = 472026;
-export const MIGRATION_ADVISORY_LOCK_KEY2 = 2;
+export const MIGRATION_ADVISORY_LOCK_KEY1 = MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1;
+export const MIGRATION_ADVISORY_LOCK_KEY2 = MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2;
 
 /**
  * Ledger protection DDL. It has NO BEGIN / COMMIT, so callers can run it inside
@@ -318,7 +928,15 @@ COMMIT;
 export async function protectSchemaMigrationsTable(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<void> {
+  assertMigrationExecutionGuard('migration_write', 'protectSchemaMigrationsTable');
+  assertClientConnectionBoundary(client, 'migration_write', 'protectSchemaMigrationsTable');
   await client.query(SCHEMA_MIGRATIONS_PROTECTION_DDL);
+}
+
+async function ensureSchemaMigrationsTableInternal(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<void> {
+  await client.query(SCHEMA_MIGRATIONS_LEDGER_DDL);
 }
 
 /**
@@ -328,14 +946,12 @@ export async function protectSchemaMigrationsTable(
 export async function ensureSchemaMigrationsTable(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<void> {
-  await client.query(SCHEMA_MIGRATIONS_LEDGER_DDL);
+  assertMigrationExecutionGuard('migration_write', 'ensureSchemaMigrationsTable');
+  assertClientConnectionBoundary(client, 'migration_write', 'ensureSchemaMigrationsTable');
+  await ensureSchemaMigrationsTableInternal(client);
 }
 
-/**
- * Tries to acquire the migration runner's session-level advisory lock.
- * Returns false when another session already holds it.
- */
-export async function acquireMigrationAdvisoryLock(
+async function acquireMigrationAdvisoryLockInternal(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<boolean> {
   const result = await client.query(
@@ -346,35 +962,71 @@ export async function acquireMigrationAdvisoryLock(
 }
 
 /**
+ * Tries to acquire the migration runner's session-level advisory lock.
+ * Returns false when another session already holds it.
+ */
+export async function acquireMigrationAdvisoryLock(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<boolean> {
+  assertMigrationExecutionGuard('migration_write', 'acquireMigrationAdvisoryLock');
+  assertClientConnectionBoundary(client, 'migration_write', 'acquireMigrationAdvisoryLock');
+  return acquireMigrationAdvisoryLockInternal(client);
+}
+
+async function releaseMigrationAdvisoryLockInternal(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<boolean> {
+  const result = await client.query('SELECT pg_advisory_unlock($1::int4, $2::int4) AS pg_advisory_unlock', [
+    MIGRATION_ADVISORY_LOCK_KEY1,
+    MIGRATION_ADVISORY_LOCK_KEY2,
+  ]);
+  const unlocked = result?.rows?.[0]?.pg_advisory_unlock;
+  return unlocked === undefined ? true : unlocked === true;
+}
+
+/**
  * Releases the migration runner's session-level advisory lock.
  * Must run on the same connection that acquired it.
  */
 export async function releaseMigrationAdvisoryLock(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<void> {
-  await client.query('SELECT pg_advisory_unlock($1::int4, $2::int4)', [
-    MIGRATION_ADVISORY_LOCK_KEY1,
-    MIGRATION_ADVISORY_LOCK_KEY2,
-  ]);
+  assertMigrationExecutionGuard('migration_write', 'releaseMigrationAdvisoryLock');
+  assertClientConnectionBoundary(client, 'migration_write', 'releaseMigrationAdvisoryLock');
+  const released = await releaseMigrationAdvisoryLockInternal(client);
+  if (!released) {
+    console.warn(
+      `[MIGRATION LOCK] pg_advisory_unlock(${MIGRATION_ADVISORY_LOCK_KEY1}, ${MIGRATION_ADVISORY_LOCK_KEY2}) returned false (lock was not held by this session).`
+    );
+  }
+}
+
+async function getAppliedMigrationRowsInternal(
+  client: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<AppliedMigration[]> {
+  const result = await client.query(
+    'SELECT version, name, checksum, applied_at FROM public.schema_migrations ORDER BY version ASC'
+  );
+  return (result.rows || []).map((row: any) => ({
+    version: row.version === undefined || row.version === null ? '' : String(row.version),
+    name: row.name === undefined || row.name === null ? '' : String(row.name),
+    checksum: row.checksum === undefined || row.checksum === null ? '' : String(row.checksum),
+    applied_at: row.applied_at === undefined || row.applied_at === null ? '' : String(row.applied_at),
+  }));
 }
 
 /**
- * Retrieves map of already applied migration versions.
+ * Retrieves map of already applied migration versions (guarded read-only query).
  */
 export async function getAppliedMigrationVersions(
   client: { query: (sql: string, params?: any[]) => Promise<any> }
 ): Promise<Map<string, AppliedMigration>> {
-  const result = await client.query(
-    'SELECT version, name, checksum, applied_at FROM public.schema_migrations ORDER BY version ASC'
-  );
+  assertMigrationExecutionGuard('read_only_audit', 'getAppliedMigrationVersions');
+  assertClientConnectionBoundary(client, 'read_only_audit', 'getAppliedMigrationVersions');
+  const rows = await getAppliedMigrationRowsInternal(client);
   const map = new Map<string, AppliedMigration>();
-  for (const row of result.rows || []) {
-    map.set(row.version, {
-      version: row.version,
-      name: row.name,
-      checksum: row.checksum,
-      applied_at: String(row.applied_at)
-    });
+  for (const row of rows) {
+    map.set(row.version, row);
   }
   return map;
 }
@@ -382,12 +1034,17 @@ export async function getAppliedMigrationVersions(
 /**
  * Applies unapplied migrations sequentially in deterministic order.
  * Tracks applied migrations in public.schema_migrations with SHA-256 checksums.
+ * Guarded at the function boundary: callers cannot bypass environment, authorization,
+ * production-target, execution-mode, or session-affinity checks.
  */
 export async function runMigrations(
   client: { query: (sql: string, params?: any[]) => Promise<any> },
   migrationsDir: string = path.resolve(__dirname, '../../migrations')
 ): Promise<MigrationSummary> {
-  const lockAcquired = await acquireMigrationAdvisoryLock(client);
+  assertMigrationExecutionGuard('migration_write', 'runMigrations');
+  assertClientConnectionBoundary(client, 'migration_write', 'runMigrations');
+
+  const lockAcquired = await acquireMigrationAdvisoryLockInternal(client);
   if (!lockAcquired) {
     throw new Error(
       `[MIGRATION LOCK BUSY] Another migration or baseline-repair runner holds the MediTrack advisory lock ` +
@@ -399,7 +1056,12 @@ export async function runMigrations(
     return await runMigrationsWithLockHeld(client, migrationsDir);
   } finally {
     try {
-      await releaseMigrationAdvisoryLock(client);
+      const released = await releaseMigrationAdvisoryLockInternal(client);
+      if (!released) {
+        console.warn(
+          `[MIGRATION LOCK] pg_advisory_unlock(${MIGRATION_ADVISORY_LOCK_KEY1}, ${MIGRATION_ADVISORY_LOCK_KEY2}) returned false during cleanup.`
+        );
+      }
     } catch (releaseErr: any) {
       // The lock is also released when the connection closes. Never mask the real error.
       console.warn(
@@ -415,73 +1077,41 @@ async function runMigrationsWithLockHeld(
   client: { query: (sql: string, params?: any[]) => Promise<any> },
   migrationsDir: string
 ): Promise<MigrationSummary> {
-  await ensureSchemaMigrationsTable(client);
-  const appliedMap = await getAppliedMigrationVersions(client);
+  await ensureSchemaMigrationsTableInternal(client);
+  const remoteRows = await getAppliedMigrationRowsInternal(client);
+  const localEntries = readLocalMigrationEntries(migrationsDir);
 
-  if (!fs.existsSync(migrationsDir)) {
-    throw new Error(`Migrations directory does not exist: ${migrationsDir}`);
+  const verification = verifyMigrationLedgerState(localEntries, remoteRows, {
+    schemaMigrationsExists: true,
+  });
+
+  if (verification.blockingErrors.length > 0) {
+    throw new Error(formatMigrationLedgerBlockingError(verification));
   }
 
-  const files = fs
-    .readdirSync(migrationsDir)
-    .filter(f => f.endsWith('.sql'))
-    .sort();
-
   const summary: MigrationSummary = {
-    total: files.length,
+    total: localEntries.length,
     applied: 0,
     skipped: 0,
     appliedVersions: [],
-    skippedVersions: []
+    skippedVersions: [],
   };
 
-  for (const file of files) {
-    const versionMatch = file.match(/^([0-9]+)/);
-    const version = versionMatch ? versionMatch[1] : file;
+  for (const version of verification.matchedVersions) {
+    const entry = localEntries.find(e => e.version === version);
+    const remote = remoteRows.find(r => canonicalizeNumericVersion(r.version) === canonicalizeNumericVersion(version));
+    console.log(
+      `[Migration] Version ${version} (${entry?.file || ''}) already applied at ${remote?.applied_at || ''} with matching checksum (${(entry?.checksum || '').substring(0, 12)}...). Skipping.`
+    );
+    summary.skipped++;
+    summary.skippedVersions.push(version);
+  }
 
-    const fullPath = path.join(migrationsDir, file);
-    const content = fs.readFileSync(fullPath, 'utf-8');
-
-    assertNonDestructiveSql(content, file);
-
-    const checksum = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
-
-    if (appliedMap.has(version)) {
-      const existing = appliedMap.get(version)!;
-      const storedChecksum = (existing.checksum || '').trim().toLowerCase();
-
-      // Enforce fail-closed integrity: Check missing or empty checksum
-      if (!storedChecksum) {
-        throw new Error(
-          `[MIGRATION CHECKSUM INVALID] Migration version "${version}" (${file}) has a missing or empty checksum in schema_migrations! Historical migrations must have verifiable SHA-256 checksums.`
-        );
-      }
-
-      // Enforce fail-closed integrity: Check malformed checksum (must be exactly 64 hexadecimal characters)
-      const sha256Regex = /^[0-9a-f]{64}$/;
-      if (!sha256Regex.test(storedChecksum)) {
-        throw new Error(
-          `[MIGRATION CHECKSUM INVALID] Migration version "${version}" (${file}) has a malformed checksum "${existing.checksum}" in schema_migrations! Expected a 64-character hexadecimal SHA-256 hash.`
-        );
-      }
-
-      // Enforce fail-closed integrity: Check checksum mismatch
-      if (storedChecksum !== checksum.toLowerCase()) {
-        throw new Error(
-          `[MIGRATION CHECKSUM MISMATCH] Migration version "${version}" (${file}) has been modified since it was applied! Stored checksum: ${existing.checksum}, current file checksum: ${checksum}. Historical migrations must be immutable.`
-        );
-      }
-
-      console.log(
-        `[Migration] Version ${version} (${file}) already applied at ${existing.applied_at} with matching checksum (${checksum.substring(0, 12)}...). Skipping.`
-      );
-      summary.skipped++;
-      summary.skippedVersions.push(version);
-      continue;
-    }
+  for (const entry of verification.pendingLocalFiles) {
+    const { version, file, checksum, content } = entry;
 
     if (version === '005') {
-      await assertMigration005PreflightCleanPg(client);
+      await assertMigration005PreflightCleanPgInternal(client);
     }
 
     console.log(`[Migration] Applying version ${version} (${file}, sha256: ${checksum.substring(0, 12)}...)...`);
@@ -498,8 +1128,16 @@ async function runMigrationsWithLockHeld(
       summary.applied++;
       summary.appliedVersions.push(version);
     } catch (err: any) {
-      await client.query('ROLLBACK');
-      const sanitized = sanitizeErrorMessage(err.message || String(err));
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackErr: any) {
+        console.warn(
+          `[Migration] ROLLBACK failed after migration error for ${file} (original error preserved): ${sanitizeErrorMessage(
+            rollbackErr?.message || String(rollbackErr)
+          )}`
+        );
+      }
+      const sanitized = sanitizeErrorMessage(err?.message || String(err));
       throw new Error(`Failed applying migration ${file}: ${sanitized}`);
     }
   }
@@ -511,13 +1149,13 @@ async function runMigrationsWithLockHeld(
  * Main migration entry point.
  */
 export async function run(): Promise<void> {
-  assertSafeExecutionEnvironment('Database Migration');
+  assertMigrationExecutionGuard('migration_write', 'Database Migration');
 
   console.log('--- MediTrack Database Migration Runner ---');
 
   let config: ValidatedDatabaseConfig;
   try {
-    config = deriveAndValidateDatabaseTarget();
+    config = deriveAndValidateDatabaseTarget({ requireSessionAffinity: true });
   } catch (err: any) {
     if (err.message && err.message.includes('[CONFIGURATION REQUIRED]')) {
       const projectRef = process.env.APPROVED_TEST_PROJECT_REF || extractProjectRef(process.env.SUPABASE_URL || '') || 'unknown';
@@ -567,7 +1205,7 @@ export async function run(): Promise<void> {
 }
 
 export async function runReadOnlyPreflight005(): Promise<Migration005PreflightReport> {
-  assertSafeExecutionEnvironment('Migration 005 Read-Only Duplicate Preflight');
+  assertMigrationExecutionGuard('read_only_audit', 'Migration 005 Read-Only Duplicate Preflight');
 
   const { supabaseAdmin } = await import('../config/supabase');
   const report = await inspectMigration005DuplicatePreflightRest(supabaseAdmin);
@@ -589,13 +1227,25 @@ export interface RemoteSchemaComparisonEntry {
   localSha256: string;
   remoteChecksum: string | null;
   appliedAt: string | null;
-  status: 'MATCH' | 'MISMATCH' | 'MISSING_REMOTE_RECORD' | 'SCHEMA_MIGRATIONS_ABSENT';
+  status:
+    | 'MATCH'
+    | 'MISMATCH'
+    | 'MISSING_REMOTE_RECORD'
+    | 'SCHEMA_MIGRATIONS_ABSENT'
+    | 'FILENAME_MISMATCH'
+    | 'INVALID_CHECKSUM'
+    | 'ORPHANED_REMOTE_ENTRY'
+    | 'INVALID_REMOTE_ENTRY'
+    | 'DUPLICATE_ENTRY';
 }
 
 export interface RemoteMigrationAuditReport {
   schemaMigrationsExists: boolean;
   schemaMigrationsColumns: Array<{ columnName: string; dataType: string }>;
   comparisons: RemoteSchemaComparisonEntry[];
+  ledgerIssues: MigrationLedgerIssue[];
+  blockingErrors: MigrationLedgerIssue[];
+  warnings: MigrationLedgerIssue[];
   ddlChecks: Array<{ name: string; present: boolean; details: string }>;
   duplicatePreflight: Migration005PreflightReport;
 }
@@ -603,19 +1253,22 @@ export interface RemoteMigrationAuditReport {
 /**
  * Pure read-only direct PostgreSQL audit comparing public.schema_migrations,
  * live DDL objects for migrations 001-005, and duplicate (notification_id, channel) preflight.
- * Executes zero mutating SQL statements.
+ * Guarded at the function boundary in read_only_audit mode; executes zero mutating SQL statements.
  */
 export async function auditRemoteMigrationsPg(
   client: { query: (sql: string, params?: any[]) => Promise<any> },
   migrationsDir: string = path.resolve(__dirname, '../../migrations')
 ): Promise<RemoteMigrationAuditReport> {
+  assertMigrationExecutionGuard('read_only_audit', 'auditRemoteMigrationsPg');
+  assertClientConnectionBoundary(client, 'read_only_audit', 'auditRemoteMigrationsPg');
+
   const regRes = await client.query(
     `SELECT to_regclass('public.schema_migrations')::text AS table_name`
   );
   const schemaMigrationsExists = Boolean(regRes?.rows?.[0]?.table_name);
 
   let schemaMigrationsColumns: Array<{ columnName: string; dataType: string }> = [];
-  const appliedMap = new Map<string, AppliedMigration>();
+  let remoteRows: AppliedMigration[] = [];
 
   if (schemaMigrationsExists) {
     const colRes = await client.query(`
@@ -630,63 +1283,27 @@ export async function auditRemoteMigrationsPg(
       dataType: String(r.data_type),
     }));
 
-    const rowsRes = await client.query(
-      'SELECT version, name, checksum, applied_at FROM public.schema_migrations ORDER BY version ASC'
-    );
-    for (const row of rowsRes?.rows || []) {
-      appliedMap.set(String(row.version), {
-        version: String(row.version),
-        name: String(row.name),
-        checksum: String(row.checksum),
-        applied_at: String(row.applied_at),
-      });
-    }
+    remoteRows = await getAppliedMigrationRowsInternal(client);
   }
 
-  const files = fs.existsSync(migrationsDir)
-    ? fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort()
+  const localEntries = fs.existsSync(migrationsDir)
+    ? fs
+        .readdirSync(migrationsDir)
+        .filter(f => f.endsWith('.sql'))
+        .sort()
+        .map(file => {
+          const versionMatch = file.match(/^([0-9]+)/);
+          const version = versionMatch ? versionMatch[1] : '';
+          const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+          const checksum = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
+          return { version, file, checksum, content };
+        })
     : [];
 
-  const comparisons: RemoteSchemaComparisonEntry[] = files.map(file => {
-    const versionMatch = file.match(/^([0-9]+)/);
-    const version = versionMatch ? versionMatch[1] : file;
-    const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
-    const localSha256 = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
-
-    if (!schemaMigrationsExists) {
-      return {
-        version,
-        file,
-        localSha256,
-        remoteChecksum: null,
-        appliedAt: null,
-        status: 'SCHEMA_MIGRATIONS_ABSENT',
-      };
-    }
-
-    const remote = appliedMap.get(version);
-    if (!remote) {
-      return {
-        version,
-        file,
-        localSha256,
-        remoteChecksum: null,
-        appliedAt: null,
-        status: 'MISSING_REMOTE_RECORD',
-      };
-    }
-
-    const status =
-      remote.checksum.trim().toLowerCase() === localSha256.toLowerCase() ? 'MATCH' : 'MISMATCH';
-    return {
-      version,
-      file,
-      localSha256,
-      remoteChecksum: remote.checksum,
-      appliedAt: remote.applied_at,
-      status,
-    };
+  const verification = verifyMigrationLedgerState(localEntries, remoteRows, {
+    schemaMigrationsExists,
   });
+  const comparisons = verification.comparisons;
 
   const ddlChecks: Array<{ name: string; present: boolean; details: string }> = [];
 
@@ -818,12 +1435,15 @@ export async function auditRemoteMigrationsPg(
     });
   }
 
-  const duplicatePreflight = await inspectMigration005DuplicatePreflightPg(client);
+  const duplicatePreflight = await inspectMigration005DuplicatePreflightPgInternal(client);
 
   return {
     schemaMigrationsExists,
     schemaMigrationsColumns,
     comparisons,
+    ledgerIssues: verification.issues,
+    blockingErrors: verification.blockingErrors,
+    warnings: verification.warnings,
     ddlChecks,
     duplicatePreflight,
   };
@@ -834,7 +1454,7 @@ export async function auditRemoteMigrationsPg(
  * Fails closed with `[BLOCKED]` when direct database credentials (`DB_PASSWORD` / `DATABASE_URL`) are unavailable.
  */
 export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditReport> {
-  assertSafeExecutionEnvironment('Read-Only Direct PostgreSQL Migration Audit');
+  assertMigrationExecutionGuard('read_only_audit', 'Read-Only Direct PostgreSQL Migration Audit');
 
   console.log('--- MediTrack Direct PostgreSQL Read-Only Migration Audit ---');
   let config: ValidatedDatabaseConfig;
@@ -856,12 +1476,22 @@ export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditRep
 
   try {
     await client.connect();
-    const report = await auditRemoteMigrationsPg(client);
+    await client.query('BEGIN TRANSACTION READ ONLY');
+    let report: RemoteMigrationAuditReport;
+    try {
+      report = await auditRemoteMigrationsPg(client);
+      await client.query('COMMIT');
+    } catch (auditErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw auditErr;
+    }
     console.log(`public.schema_migrations exists (to_regclass): ${report.schemaMigrationsExists}`);
     if (report.schemaMigrationsExists) {
       console.log('schema_migrations columns:', JSON.stringify(report.schemaMigrationsColumns));
     }
     console.log('Migration checksum comparisons:', JSON.stringify(report.comparisons, null, 2));
+    console.log('Ledger blocking errors:', JSON.stringify(report.blockingErrors, null, 2));
+    console.log('Ledger warnings:', JSON.stringify(report.warnings, null, 2));
     console.log('DDL checks:', JSON.stringify(report.ddlChecks, null, 2));
     console.log('005 duplicate preflight:', JSON.stringify(report.duplicatePreflight, null, 2));
     return report;

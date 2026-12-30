@@ -7,6 +7,8 @@ import {
   isKnownProductionProjectRef,
 } from '../utils/environmentGuard';
 import {
+  MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1,
+  MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2,
   resolveDatabaseConfig,
   createPostgresClient,
   DatabaseTargetOptions,
@@ -14,6 +16,7 @@ import {
 } from '../config/database';
 import {
   assertNonDestructiveSql,
+  assertClientConnectionBoundary,
   inspectMigration005DuplicatePreflightPg,
   formatMigration005PreflightError,
   Migration005PreflightReport,
@@ -66,8 +69,10 @@ export function resolveBaselineRepairProjectRef(): string {
 
   return ref;
 }
-export const BASELINE_ADVISORY_LOCK_KEY1 = 472026;
-export const BASELINE_ADVISORY_LOCK_KEY2 = 1;
+// Re-exported alias to the single canonical lock key pair in config/database.ts.
+// Baseline repair and migration runner MUST share this pair for mutual exclusion.
+export const BASELINE_ADVISORY_LOCK_KEY1 = MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1;
+export const BASELINE_ADVISORY_LOCK_KEY2 = MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2;
 
 export interface HistoricalBaselineSpec {
   version: string;
@@ -472,13 +477,14 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
     );
   }
 
-  // Validate active target (DATABASE_URL or discrete DB_HOST/DB_USER)
+  // Validate active target (DATABASE_URL or discrete DB_HOST/DB_USER) with session affinity required
   resolveDatabaseConfig({
     ...dbOptions,
     password:
       dbOptions?.password ||
       (connStr ? undefined : process.env.DB_PASSWORD || process.env.SUPABASE_DB_PASSWORD || process.env.PGPASSWORD || 'offline-identity-check-placeholder'),
     approvedProjectRef: approvedRef,
+    requireSessionAffinity: true,
   });
 
   // Also reject conflicting discrete DB_HOST/DB_USER leftover alongside DATABASE_URL
@@ -491,6 +497,7 @@ export function assertBaselineRepairProjectIdentity(dbOptions?: DatabaseTargetOp
         user: staleUser || `postgres.${approvedRef}`,
         password: 'offline-conflict-check-placeholder',
         approvedProjectRef: approvedRef,
+        requireSessionAffinity: true,
       });
     }
   }
@@ -501,6 +508,7 @@ export function resolveBaselineRepairDbConfig(dbOptions?: DatabaseTargetOptions)
   return resolveDatabaseConfig({
     ...dbOptions,
     approvedProjectRef: resolveBaselineRepairProjectRef(),
+    requireSessionAffinity: true,
   });
 }
 
@@ -1188,6 +1196,7 @@ export async function executeBaselineRepair(
 ): Promise<BaselineRepairExecutionResult> {
   assertBaselineRepairAuthorization({ confirmExecute: options?.confirmExecute });
   assertBaselineRepairProjectIdentity(options?.dbOptions);
+  assertClientConnectionBoundary(client, 'migration_write', 'executeBaselineRepair');
   const migrationsDir = options?.migrationsDir || path.resolve(__dirname, '../../migrations');
 
   // Pre-validate local baseline files before opening transaction

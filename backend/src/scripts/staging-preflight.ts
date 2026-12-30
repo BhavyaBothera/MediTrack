@@ -29,6 +29,7 @@ import {
   validateAndExtractSupabaseUrl,
 } from '../utils/environmentGuard';
 import { BACKEND_ROOT } from '../config/loadEnv';
+import { assertSessionAffinityConnection } from '../config/database';
 
 export interface StagingPreflightInput {
   nodeEnv: string;
@@ -72,6 +73,8 @@ interface ParsedDatabaseUrl {
   user: string;
   database: string;
   hasPassword: boolean;
+  pgbouncer: boolean;
+  poolMode: string;
 }
 
 const PROJECT_REF_REGEX = /^[a-z0-9_-]+$/;
@@ -129,6 +132,14 @@ function tryParseDatabaseUrl(raw: string): { parsed?: ParsedDatabaseUrl; error?:
       return { error: 'DATABASE_URL database name contains invalid percent-encoding.' };
     }
   }
+  const pgbouncer = (url.searchParams.get('pgbouncer') || '').trim().toLowerCase() === 'true';
+  const poolMode = (
+    url.searchParams.get('pool_mode') ||
+    url.searchParams.get('pooler_mode') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
   return {
     parsed: {
       host: url.hostname.toLowerCase(),
@@ -136,6 +147,8 @@ function tryParseDatabaseUrl(raw: string): { parsed?: ParsedDatabaseUrl; error?:
       user: user.toLowerCase(),
       database: database.toLowerCase(),
       hasPassword: Boolean(rawPassword),
+      pgbouncer,
+      poolMode,
     },
   };
 }
@@ -358,14 +371,32 @@ export function verifyStagingIdentity(input: StagingPreflightInput): StagingPref
       checks.push(check('S8', 'Database target identifies the staging project', false, resolved.error));
     } else {
       const hostRef = normalizeProjectRef(resolved.ref || '');
+      let affinityError = '';
+      if (hostRef === supabaseRef) {
+        try {
+          assertSessionAffinityConnection(
+            {
+              host,
+              port: port || undefined,
+              poolMode: parsedUrl?.poolMode || undefined,
+              pgbouncer: parsedUrl?.pgbouncer,
+            },
+            'Staging migration/runner connection'
+          );
+        } catch (err: any) {
+          affinityError = err?.message || String(err);
+        }
+      }
       checks.push(
         check(
           'S8',
           'Database target identifies the staging project',
-          hostRef === supabaseRef,
+          hostRef === supabaseRef && !affinityError,
           hostRef !== supabaseRef
             ? `Database target identifies project "${hostRef}", but SUPABASE_URL targets "${supabaseRef || 'unknown'}".`
-            : `Database host "${host}" and username "${user}" identify staging project "${hostRef}".`
+            : affinityError
+            ? affinityError
+            : `Database host "${host}" and username "${user}" identify staging project "${hostRef}" with session affinity.`
         )
       );
     }

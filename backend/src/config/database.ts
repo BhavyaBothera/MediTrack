@@ -24,6 +24,20 @@ import { BACKEND_ROOT } from './loadEnv';
  * on many networks).
  */
 
+/**
+ * Single canonical PostgreSQL advisory lock key pair shared by ALL migration
+ * and baseline-repair operations (`migrate.ts` and `baselineRepair.ts`).
+ *
+ * PostgreSQL's session-level `pg_try_advisory_lock(k1, k2)` and
+ * transaction-level `pg_advisory_xact_lock(k1, k2)` share the same advisory
+ * lock namespace, so using one shared constant pair guarantees mutual exclusion
+ * between `runMigrations()` and `executeBaselineRepair()` and eliminates key drift.
+ */
+export const MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1 = 472026 as const;
+export const MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2 = 1 as const;
+
+export type PoolMode = 'session' | 'transaction' | 'unknown';
+
 export interface DatabaseTargetOptions {
   connectionString?: string;
   host?: string;
@@ -34,6 +48,12 @@ export interface DatabaseTargetOptions {
   ssl?: boolean | object;
   approvedProjectRef?: string;
   caPath?: string;
+  /**
+   * When true, rejects connections that cannot guarantee PostgreSQL session
+   * affinity (for example Supabase Transaction Pooler port 6543, non-5432
+   * pooler ports, `pgbouncer=true`, or `pool_mode=transaction`).
+   */
+  requireSessionAffinity?: boolean;
 }
 
 export interface ValidatedPgSslOptions {
@@ -52,6 +72,8 @@ export interface ValidatedDatabaseConfig {
   sanitizedTarget: string;
   source: 'connection_string' | 'discrete';
   caPath: string;
+  poolMode?: PoolMode;
+  pgbouncer?: boolean;
 }
 
 function configError(code: string, message: string): Error {
@@ -200,9 +222,88 @@ interface ParsedConnectionString {
   user: string;
   password: string;
   database: string;
+  poolMode: PoolMode;
+  pgbouncer: boolean;
 }
 
-function parseConnectionString(raw: string): ParsedConnectionString {
+function parsePoolMode(value: string | null | undefined): PoolMode {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'session') return 'session';
+  if (normalized === 'transaction') return 'transaction';
+  return 'unknown';
+}
+
+export interface SessionAffinityTarget {
+  host?: string;
+  port?: number | string;
+  poolMode?: PoolMode | string;
+  pgbouncer?: boolean | string;
+}
+
+/**
+ * Verifies that a PostgreSQL connection target can safely hold session-level
+ * advisory locks (used by the migration runner across per-migration commits).
+ * Fails closed without rewriting the port or falling back to a direct host.
+ */
+export function assertSessionAffinityConnection(
+  target: SessionAffinityTarget,
+  operationName: string = 'session-level advisory lock operation'
+): void {
+  const normalizedHost = String(target.host || '').trim().toLowerCase();
+  const rawPort = target.port;
+  const parsedPort =
+    rawPort === undefined || rawPort === null || String(rawPort).trim() === ''
+      ? undefined
+      : Number(String(rawPort).trim());
+  const rawPoolMode = String(target.poolMode ?? process.env.DB_POOL_MODE ?? process.env.PGPOOLMODE ?? '')
+    .trim()
+    .toLowerCase();
+  const pgbouncerEnabled =
+    target.pgbouncer === true ||
+    String(target.pgbouncer ?? '').trim().toLowerCase() === 'true';
+
+  if (pgbouncerEnabled) {
+    throw configError(
+      'SESSION AFFINITY REJECTION',
+      `${operationName} cannot run on a PgBouncer/transaction-pooled connection (pgbouncer=true). ` +
+        'Use Supabase Session Pooler (port 5432) or a direct PostgreSQL connection without fallback.'
+    );
+  }
+
+  if (rawPoolMode === 'transaction') {
+    throw configError(
+      'SESSION AFFINITY REJECTION',
+      `${operationName} cannot run in transaction pooling mode (pool_mode=transaction). ` +
+        'Session-level advisory locks require session affinity (Supabase Session Pooler port 5432).'
+    );
+  }
+
+  if (parsedPort !== undefined && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+    throw configError(
+      'SESSION AFFINITY REJECTION',
+      `${operationName} received an invalid port for session-affinity validation.`
+    );
+  }
+
+  if (parsedPort === 6543) {
+    throw configError(
+      'SESSION AFFINITY REJECTION',
+      `${operationName} is blocked on port 6543 (Supabase Transaction Pooler). ` +
+        'Session-level advisory locks are unsafe on transaction poolers; configure Session Pooler port 5432 explicitly.'
+    );
+  }
+
+  const isSupabasePoolerHost = /\.pooler\.supabase\.com$/.test(normalizedHost);
+  if (isSupabasePoolerHost && parsedPort !== undefined && parsedPort !== 5432) {
+    throw configError(
+      'SESSION AFFINITY REJECTION',
+      `${operationName} is blocked on Supabase pooler host "${target.host}" with non-session port ${parsedPort}. ` +
+        'Only port 5432 is permitted for Session Pooler operations requiring session affinity.'
+    );
+  }
+}
+
+export function parseConnectionString(raw: string): ParsedConnectionString {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -251,8 +352,12 @@ function parseConnectionString(raw: string): ParsedConnectionString {
 
   const pathname = parsed.pathname.replace(/^\//, '');
   const database = pathname ? safeDecode(pathname, 'database name') : 'postgres';
+  const pgbouncer = (parsed.searchParams.get('pgbouncer') || '').trim().toLowerCase() === 'true';
+  const poolMode = parsePoolMode(
+    parsed.searchParams.get('pool_mode') || parsed.searchParams.get('pooler_mode')
+  );
 
-  return { host: parsed.hostname, port, user, password, database };
+  return { host: parsed.hostname, port, user, password, database, poolMode, pgbouncer };
 }
 
 /**
@@ -407,6 +512,8 @@ export function resolveDatabaseConfig(options?: DatabaseTargetOptions): Validate
       user,
       password: String(password),
       database: database || 'postgres',
+      poolMode: parsePoolMode(process.env.DB_POOL_MODE || process.env.PGPOOLMODE),
+      pgbouncer: String(process.env.DB_PGBOUNCER || '').trim().toLowerCase() === 'true',
     };
     source = 'discrete';
   }
@@ -419,6 +526,18 @@ export function resolveDatabaseConfig(options?: DatabaseTargetOptions): Validate
   }
 
   validateTarget(approvedProjectRef, target.host, target.user);
+
+  if (options?.requireSessionAffinity === true) {
+    assertSessionAffinityConnection(
+      {
+        host: target.host,
+        port: target.port,
+        poolMode: target.poolMode,
+        pgbouncer: target.pgbouncer,
+      },
+      'PostgreSQL session-affinity operation'
+    );
+  }
 
   const caPath = (options?.caPath || process.env.DB_SSL_CA || '').trim();
   const resolvedCaPath = caPath
@@ -437,6 +556,8 @@ export function resolveDatabaseConfig(options?: DatabaseTargetOptions): Validate
     sanitizedTarget: `${target.user}@${target.host}:${target.port}/${target.database || 'postgres'}`,
     source,
     caPath: resolvedCaPath,
+    poolMode: target.poolMode,
+    pgbouncer: target.pgbouncer,
   } as ValidatedDatabaseConfig;
 
   return withHiddenPassword(config, target.password);

@@ -51,6 +51,11 @@ const MANAGED_ENV_KEYS = [
   'BASELINE_REPAIR_PROJECT_REF',
   'APPROVED_TEST_PROJECT_REF',
   'SUPABASE_URL',
+  'SUPABASE_PROJECT_REF',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'SUPABASE_ANON_KEY',
+  'SUPABASE_SECRET_KEY',
+  'PRODUCTION_PROJECT_REF',
   'DATABASE_URL',
 ];
 
@@ -195,7 +200,7 @@ function executeOracle(body: string, ctx: OracleContext): boolean {
   return evaluateExists(parsed.existsWhere, ctx);
 }
 
-function withStagingEnv<T>(fn: () => T): T {
+function withStagingEnv<T>(fn: () => Promise<T> | T, overrides: Record<string, string> = {}): Promise<T> | T {
   const saved = new Map<string, string | undefined>();
   for (const key of MANAGED_ENV_KEYS) {
     saved.set(key, process.env[key]);
@@ -206,14 +211,26 @@ function withStagingEnv<T>(fn: () => T): T {
   process.env.APPROVED_TEST_PROJECT_REF = STAGING_TEST_PROJECT_REF;
   process.env.SUPABASE_URL = `https://${STAGING_TEST_PROJECT_REF}.supabase.co`;
   process.env.DATABASE_URL = `postgresql://postgres.${STAGING_TEST_PROJECT_REF}:offline-test-pass@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres`;
-  try {
-    return fn();
-  } finally {
+  for (const [key, value] of Object.entries(overrides)) {
+    process.env[key] = value;
+  }
+  const restore = () => {
     for (const key of MANAGED_ENV_KEYS) {
       const old = saved.get(key);
       if (old === undefined) delete process.env[key];
       else process.env[key] = old;
     }
+  };
+  try {
+    const out = fn();
+    if (out && typeof (out as any).then === 'function') {
+      return (out as Promise<T>).finally(restore);
+    }
+    restore();
+    return out;
+  } catch (err) {
+    restore();
+    throw err;
   }
 }
 
@@ -436,12 +453,16 @@ async function main(): Promise<void> {
   );
 
   const protectionClientQueries: string[] = [];
-  await protectSchemaMigrationsTable({
-    query: async (sql: string) => {
-      protectionClientQueries.push(sql);
-      return { rowCount: 0, rows: [] };
-    },
-  });
+  await withStagingEnv(
+    () =>
+      protectSchemaMigrationsTable({
+        query: async (sql: string) => {
+          protectionClientQueries.push(sql);
+          return { rowCount: 0, rows: [] };
+        },
+      }),
+    { TEST_EXECUTION_AUTHORIZED: 'true' }
+  );
   assert(
     protectionClientQueries.length === 1 &&
       protectionClientQueries[0].includes('REVOKE ALL ON TABLE public.schema_migrations FROM PUBLIC') &&

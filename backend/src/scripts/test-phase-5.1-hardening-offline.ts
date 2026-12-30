@@ -113,6 +113,45 @@ class MockPgClient {
   }
 }
 
+const STAGING_TEST_REF = 'offline-staging-project-ref';
+const MANAGED_ENV_KEYS = [
+  'NODE_ENV',
+  'TEST_EXECUTION_AUTHORIZED',
+  'APPROVED_TEST_PROJECT_REF',
+  'PRODUCTION_PROJECT_REF',
+  'SUPABASE_URL',
+  'SUPABASE_PROJECT_REF',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'SUPABASE_ANON_KEY',
+  'SUPABASE_SECRET_KEY',
+  'MEDITRACK_READ_ONLY_AUDIT',
+  'DB_POOL_MODE',
+  'PGPOOLMODE',
+  'DB_PGBOUNCER',
+  'DATABASE_URL',
+];
+
+async function withStagingEnv<T>(fn: () => Promise<T> | T): Promise<T> {
+  const saved = new Map<string, string | undefined>();
+  for (const key of MANAGED_ENV_KEYS) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  process.env.NODE_ENV = 'development';
+  process.env.TEST_EXECUTION_AUTHORIZED = 'true';
+  process.env.APPROVED_TEST_PROJECT_REF = STAGING_TEST_REF;
+  process.env.SUPABASE_URL = `https://${STAGING_TEST_REF}.supabase.co`;
+  try {
+    return await fn();
+  } finally {
+    for (const key of MANAGED_ENV_KEYS) {
+      const old = saved.get(key);
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    }
+  }
+}
+
 async function main(): Promise<void> {
   console.log('========================================================================');
   console.log(' MEDITRACK – PHASE 5.1 MIGRATION RUNNER SECURITY HARDENING (OFFLINE)');
@@ -153,7 +192,7 @@ async function main(): Promise<void> {
   }
 
   // 2. The runner sends the ledger DDL as exactly one query.
-  {
+  await withStagingEnv(async () => {
     const client = new MockPgClient();
     await ensureSchemaMigrationsTable(client);
     assert(client.queries.length === 1, 'ledger bootstrap is sent as one query', JSON.stringify(client.queries));
@@ -163,10 +202,10 @@ async function main(): Promise<void> {
         client.queries[0].sql.includes('ENABLE ROW LEVEL SECURITY'),
       'the single query contains create + revoke + RLS (no exposed interval)'
     );
-  }
+  });
 
   // 3. Lock ordering and session-level semantics across a full run.
-  {
+  await withStagingEnv(async () => {
     const client = new MockPgClient();
     const summary = await runMigrations(client, MIGRATIONS_DIR);
     const lockIdx = client.queries.findIndex(q => /SELECT PG_TRY_ADVISORY_LOCK/.test(q.sql.toUpperCase()));
@@ -206,10 +245,10 @@ async function main(): Promise<void> {
       commitIdx > lockIdx && commitIdx < unlockIdx,
       'per-migration COMMIT happens while the session lock is still held'
     );
-  }
+  });
 
   // 4. Busy lock fails closed.
-  {
+  await withStagingEnv(async () => {
     const client = new MockPgClient();
     client.anotherRunnerHoldsLock = true;
     let message = '';
@@ -228,10 +267,10 @@ async function main(): Promise<void> {
       'busy lock aborts before any ledger write'
     );
     assert(client.ledger.size === 0, 'busy lock applies no migration');
-  }
+  });
 
   // 5. Lock is released even when a migration fails.
-  {
+  await withStagingEnv(async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meditrack-5.1-'));
     fs.writeFileSync(path.join(tmpDir, '001_fail_me.sql'), 'FAIL_ME;\n');
     const client = new MockPgClient();
@@ -252,7 +291,7 @@ async function main(): Promise<void> {
       client.queries.some(q => q.sql.trim().toUpperCase() === 'ROLLBACK'),
       'failed migration still rolls back its own transaction'
     );
-  }
+  });
 
   // 6. Migration 007 search_path and grant hardening.
   {
