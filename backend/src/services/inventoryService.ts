@@ -156,7 +156,10 @@ export class InventoryService {
   }
 
   /**
-   * Refill or manually adjust stock
+   * Refill or manually adjust stock.
+   * Enforces medicine ownership (IDOR defense), validates positive refill quantities,
+   * and uses the atomic PostgreSQL RPC `adjust_medicine_stock_atomic` (migration 009)
+   * when available so balance updates and ledger inserts commit together.
    */
   async updateStock(params: {
     medicineId: string;
@@ -166,40 +169,107 @@ export class InventoryService {
     referenceNote?: string;
     performedBy: string;
     newThreshold?: number;
+    idempotencyKey?: string;
   }): Promise<{ success: boolean; currentStock: number }> {
-    const inv = await this.getOrCreateInventory(params.medicineId, params.patientId);
-    let newBalance = 0;
-
-    if (params.transactionType === 'manual_refill') {
-      newBalance = Number(inv.current_stock) + Number(params.quantityChange);
-    } else if (params.transactionType === 'adjustment' || params.transactionType === 'correction') {
-      newBalance = Math.max(0, Number(inv.current_stock) + Number(params.quantityChange));
+    const qty = Number(params.quantityChange);
+    if (!Number.isFinite(qty)) {
+      const err: any = new Error('quantityChange must be a valid finite number.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (params.transactionType === 'manual_refill' && qty <= 0) {
+      const err: any = new Error('Refill quantity must be greater than zero.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (params.newThreshold !== undefined && (!Number.isFinite(Number(params.newThreshold)) || Number(params.newThreshold) < 0)) {
+      const err: any = new Error('Low-stock threshold must be a non-negative number.');
+      err.statusCode = 400;
+      throw err;
     }
 
-    // Insert transaction
-    await this.client.from('inventory_transactions').insert({
+    // Strict IDOR check: verify medicine belongs to target patient before modifying inventory
+    const { data: med, error: medErr } = await this.client
+      .from('medicines')
+      .select('id, patient_id')
+      .eq('id', params.medicineId)
+      .maybeSingle();
+
+    if (medErr || !med || med.patient_id !== params.patientId) {
+      const err: any = new Error('Medicine not found for this patient.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    if (typeof this.client.rpc === 'function') {
+      const { data: rpcRows, error: rpcErr } = await this.client.rpc('adjust_medicine_stock_atomic', {
+        p_medicine_id: params.medicineId,
+        p_patient_id: params.patientId,
+        p_quantity_change: qty,
+        p_transaction_type: params.transactionType,
+        p_reference_note: params.referenceNote || 'Manual stock update',
+        p_performed_by: params.performedBy,
+        p_new_threshold: params.newThreshold !== undefined ? Number(params.newThreshold) : null,
+        p_idempotency_key: params.idempotencyKey ?? null,
+      });
+
+      if (!rpcErr && rpcRows) {
+        const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+        return { success: true, currentStock: Number(row?.balance_after ?? 0) };
+      }
+
+      const rpcMsg = String(rpcErr?.message || '');
+      if (rpcErr && rpcErr.code !== 'PGRST202' && !rpcMsg.includes('adjust_medicine_stock_atomic')) {
+        throw new Error(`Failed updating stock: ${rpcMsg}`);
+      }
+    }
+
+    // Pre-migration-009 fallback: checked optimistic update verifying ownership
+    const inv = await this.getOrCreateInventory(params.medicineId, params.patientId);
+    if (inv.patient_id !== params.patientId) {
+      const err: any = new Error('Inventory ownership mismatch.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const oldStock = Number(inv.current_stock);
+    const newBalance = Math.max(0, oldStock + qty);
+    const nextThreshold = params.newThreshold !== undefined ? Number(params.newThreshold) : Number(inv.low_stock_threshold);
+    const isLowStock = newBalance <= nextThreshold;
+
+    const { data: updatedInv, error: updateErr } = await this.client
+      .from('medicine_inventory')
+      .update({
+        current_stock: newBalance,
+        low_stock_threshold: nextThreshold,
+        last_refill_date: params.transactionType === 'manual_refill' ? new Date().toISOString().split('T')[0] : inv.last_refill_date,
+        last_refill_quantity: params.transactionType === 'manual_refill' ? qty : inv.last_refill_quantity,
+        low_stock_alert_sent: isLowStock,
+      })
+      .eq('id', inv.id)
+      .eq('current_stock', oldStock)
+      .select('id')
+      .maybeSingle();
+
+    if (updateErr) throw updateErr;
+    if (!updatedInv) {
+      const err: any = new Error('Stock changed concurrently. Please retry.');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const { error: txErr } = await this.client.from('inventory_transactions').insert({
       inventory_id: inv.id,
       medicine_id: params.medicineId,
       patient_id: params.patientId,
       transaction_type: params.transactionType,
-      quantity_change: params.quantityChange,
+      quantity_change: newBalance - oldStock,
       balance_after: newBalance,
       reference_note: params.referenceNote || 'Manual stock update',
+      idempotency_key: params.idempotencyKey ?? null,
       performed_by: params.performedBy,
     });
-
-    const isLowStock = newBalance <= (params.newThreshold || Number(inv.low_stock_threshold));
-
-    await this.client
-      .from('medicine_inventory')
-      .update({
-        current_stock: newBalance,
-        low_stock_threshold: params.newThreshold || inv.low_stock_threshold,
-        last_refill_date: params.transactionType === 'manual_refill' ? new Date().toISOString().split('T')[0] : inv.last_refill_date,
-        last_refill_quantity: params.transactionType === 'manual_refill' ? params.quantityChange : inv.last_refill_quantity,
-        low_stock_alert_sent: isLowStock,
-      })
-      .eq('id', inv.id);
+    if (txErr) throw txErr;
 
     return { success: true, currentStock: newBalance };
   }
@@ -311,8 +381,10 @@ export class InventoryService {
     }
 
     return items.map((item: any) => {
-      const dailyConsumption = consumptionMap[item.medicine_id] || 1;
-      const remainingDays = dailyConsumption > 0 ? Math.floor(Number(item.current_stock) / dailyConsumption) : 999;
+      const scheduledDaily = consumptionMap[item.medicine_id];
+      const dailyConsumption = scheduledDaily && scheduledDaily > 0 ? scheduledDaily : null;
+      const remainingDays =
+        dailyConsumption !== null ? Math.floor(Number(item.current_stock) / dailyConsumption) : null;
       return {
         ...item,
         dailyConsumption,

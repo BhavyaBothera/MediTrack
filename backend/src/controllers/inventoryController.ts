@@ -7,6 +7,7 @@ import {
   assertNoSyntheticControlFields,
   UntrustedSyntheticControlError,
 } from '../notifications/syntheticTestBoundary';
+import { isValidUuid } from '../utils/validation';
 
 export class InventoryController {
   async getInventory(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -55,8 +56,8 @@ export class InventoryController {
       const { medicineId, quantity, note, newThreshold } = req.body;
       const patientId = req.body.patientId || req.user?.id;
 
-      if (!medicineId || !quantity) {
-        res.status(400).json({ success: false, error: 'medicineId and quantity are required' });
+      if (!medicineId || !isValidUuid(medicineId) || quantity === undefined) {
+        res.status(400).json({ success: false, error: 'Valid medicineId and quantity are required' });
         return;
       }
 
@@ -68,14 +69,14 @@ export class InventoryController {
         patientId,
         quantityChange: Number(quantity),
         transactionType: 'manual_refill',
-        referenceNote: note || 'Manual refill',
+        referenceNote: typeof note === 'string' ? note.trim().slice(0, 240) : 'Manual refill',
         performedBy: req.user!.id,
-        newThreshold: newThreshold ? Number(newThreshold) : undefined,
+        newThreshold: newThreshold !== undefined && newThreshold !== '' ? Number(newThreshold) : undefined,
       });
 
       res.json({ success: true, result });
     } catch (err: any) {
-      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 500;
       res.status(status).json({ success: false, error: err.message });
     }
   }
@@ -87,8 +88,8 @@ export class InventoryController {
       const { medicineId, quantityChange, note, newThreshold } = req.body;
       const patientId = req.body.patientId || req.user?.id;
 
-      if (!medicineId || quantityChange === undefined) {
-        res.status(400).json({ success: false, error: 'medicineId and quantityChange are required' });
+      if (!medicineId || !isValidUuid(medicineId) || quantityChange === undefined) {
+        res.status(400).json({ success: false, error: 'Valid medicineId and quantityChange are required' });
         return;
       }
 
@@ -100,14 +101,14 @@ export class InventoryController {
         patientId,
         quantityChange: Number(quantityChange),
         transactionType: 'adjustment',
-        referenceNote: note || 'Stock adjustment',
+        referenceNote: typeof note === 'string' ? note.trim().slice(0, 240) : 'Stock adjustment',
         performedBy: req.user!.id,
-        newThreshold: newThreshold ? Number(newThreshold) : undefined,
+        newThreshold: newThreshold !== undefined && newThreshold !== '' ? Number(newThreshold) : undefined,
       });
 
       res.json({ success: true, result });
     } catch (err: any) {
-      const status = err instanceof UntrustedSyntheticControlError ? 400 : 500;
+      const status = err instanceof UntrustedSyntheticControlError ? 400 : err?.statusCode || 500;
       res.status(status).json({ success: false, error: err.message });
     }
   }

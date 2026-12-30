@@ -1,72 +1,80 @@
 import { api } from '../api.js';
+import {
+  escapeHtml,
+  icon,
+  openPromptModal,
+  renderEmptyState,
+  renderErrorState,
+  todayLocalIso,
+} from '../utils.js';
 
 export const prescriptionsPage = {
   async render() {
+    const user = api.getUser();
+    const isOwnerView = !user || api.getActivePatientId() === user.id;
+
     return `
       <div class="section-header">
         <div>
-          <h2 class="section-title"><span>📋</span> Prescription Management</h2>
-          <p style="font-size:13px; color:var(--text-muted); margin-top:2px;">
-            Securely upload doctor prescriptions, retain revision history, and utilize OCR assistance to populate schedules.
-          </p>
+          <h2 class="section-title">${icon('fileText', 19)} Prescriptions</h2>
+          <p class="section-subtitle">Private encrypted storage with short-lived (5-minute) signed links and patient-only uploads.</p>
         </div>
-        <button id="btn-open-upload-pres" class="btn btn-primary">
-          + Upload New Prescription
-        </button>
+        ${isOwnerView ? `<button type="button" id="btn-open-upload-pres" class="btn btn-primary">${icon('upload', 15)} Upload Prescription</button>` : ''}
       </div>
 
-      <!-- OCR Human Verification Safeguard Banner -->
-      <div style="background:#fefce8; border:1px solid #fef08a; border-radius:var(--radius-md); padding:12px 18px; margin-bottom:20px; font-size:12px; color:#854d0e; display:flex; align-items:center; gap:10px;">
-        <span style="font-size:16px;">🤖</span>
-        <div><strong>OCR & AI Safeguard:</strong> Extracted medicine names and dosages are assistance recommendations only. The system will never automatically activate medicines or modify prescribed dosages without explicit human review and confirmation.</div>
+      <div class="notice-banner notice-warning">
+        ${icon('alert', 16)}
+        <div><strong>Advisory Review Only:</strong> Medication text extraction inspects only notes you provide and never auto-creates or alters prescriptions or active medicines.</div>
       </div>
 
-      <!-- Prescriptions Grid -->
       <div class="medicines-grid" id="prescriptions-list-slot">
-        <div style="text-align:center; padding:40px; color:var(--text-muted);">Loading prescriptions...</div>
+        <div class="skeleton-dose-card skeleton-shimmer" style="height:180px;"></div>
+        <div class="skeleton-dose-card skeleton-shimmer" style="height:180px;"></div>
       </div>
 
-      <!-- Upload Modal -->
       <div class="modal-backdrop" id="pres-modal">
-        <div class="modal-content" style="max-width:580px;">
+        <div class="modal-content" style="max-width:560px;">
           <div class="modal-header">
             <h3>Upload Prescription Document</h3>
-            <button class="btn-icon" id="btn-close-pres-modal">✕</button>
+            <button type="button" class="btn-icon" id="btn-close-pres-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="pres-form">
             <div class="modal-body">
               <div class="form-group">
-                <label class="form-label">Prescription File (Image or PDF) *</label>
-                <input type="file" id="form-pres-file" class="form-control" accept="image/*,.pdf" required />
+                <label class="form-label" for="form-pres-file">Document (PDF, JPEG, PNG, WebP — max 10 MB) *</label>
+                <input type="file" id="form-pres-file" class="form-control" accept="application/pdf,image/jpeg,image/png,image/webp" required />
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Doctor Name</label>
-                  <input type="text" id="form-pres-doctor" class="form-control" placeholder="Dr. V. K. Gupta" />
+                  <label class="form-label" for="form-pres-doctor">Prescribing Doctor</label>
+                  <input type="text" id="form-pres-doctor" class="form-control" placeholder="Optional" />
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Prescription Date *</label>
-                  <input type="date" id="form-pres-date" class="form-control" value="${new Date().toISOString().split('T')[0]}" required />
+                  <label class="form-label" for="form-pres-date">Prescription Date *</label>
+                  <input type="date" id="form-pres-date" class="form-control" value="${todayLocalIso()}" required />
                 </div>
               </div>
 
-              <div class="form-group">
-                <label class="form-label">Diagnosis / Condition</label>
-                <input type="text" id="form-pres-diag" class="form-control" placeholder="Type 2 Diabetes, Hypertension" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label" for="form-pres-valid">Valid Until (Optional)</label>
+                  <input type="date" id="form-pres-valid" class="form-control" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="form-pres-diag">Diagnosis / Reason</label>
+                  <input type="text" id="form-pres-diag" class="form-control" placeholder="Optional" />
+                </div>
               </div>
 
-              <div class="form-group">
-                <label class="form-label">Prescription Notes / Text for OCR Assistance</label>
-                <textarea id="form-pres-notes" class="form-control" rows="3" placeholder="e.g. Rx: Metformin 500mg twice daily, Pantoprazole 40mg before breakfast"></textarea>
-                <small style="color:var(--text-muted); font-size:11px;">
-                  Note: OCR extracts suggested medicines for human review. MediTrack will never alter dosages without explicit user verification.
-                </small>
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label" for="form-pres-notes">Notes (Optional advisory text parsing)</label>
+                <textarea id="form-pres-notes" class="form-control" rows="3" placeholder="Paste prescription notes if you want advisory name/dosage suggestions to review manually."></textarea>
               </div>
             </div>
             <div class="modal-footer">
               <button type="button" class="btn btn-secondary" id="btn-cancel-pres">Cancel</button>
-              <button type="submit" class="btn btn-primary">Upload & Process</button>
+              <button type="submit" class="btn btn-primary" id="btn-submit-pres">Upload Securely</button>
             </div>
           </form>
         </div>
@@ -76,42 +84,47 @@ export const prescriptionsPage = {
 
   async init() {
     const modal = document.getElementById('pres-modal');
-    const btnOpen = document.getElementById('btn-open-upload-pres');
-    const btnClose = document.getElementById('btn-close-pres-modal');
-    const btnCancel = document.getElementById('btn-cancel-pres');
     const form = document.getElementById('pres-form');
+    const closeModal = () => modal?.classList.remove('active');
 
-    btnOpen?.addEventListener('click', () => {
-      form.reset();
-      modal.classList.add('active');
+    document.getElementById('btn-open-upload-pres')?.addEventListener('click', () => {
+      form?.reset();
+      document.getElementById('form-pres-date').value = todayLocalIso();
+      modal?.classList.add('active');
     });
+    document.getElementById('btn-close-pres-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-cancel-pres')?.addEventListener('click', closeModal);
 
-    const closeModal = () => modal.classList.remove('active');
-    btnClose?.addEventListener('click', closeModal);
-    btnCancel?.addEventListener('click', closeModal);
-
-    form?.addEventListener('submit', async (e) => {
+    form?.addEventListener('submit', async e => {
       e.preventDefault();
-      const fileInput = document.getElementById('form-pres-file');
-      const file = fileInput.files[0];
+      const file = document.getElementById('form-pres-file').files[0];
       if (!file) return;
+      if (file.size > 10 * 1024 * 1024) {
+        window.app.showToast('File exceeds the 10 MB size limit.', 'error');
+        return;
+      }
+
+      const btn = document.getElementById('btn-submit-pres');
+      if (btn) btn.disabled = true;
 
       const formData = new FormData();
       formData.append('prescriptionFile', file);
-      formData.append('doctorName', document.getElementById('form-pres-doctor').value);
+      formData.append('doctorName', document.getElementById('form-pres-doctor').value.trim());
       formData.append('prescriptionDate', document.getElementById('form-pres-date').value);
-      formData.append('diagnosis', document.getElementById('form-pres-diag').value);
-      formData.append('notes', document.getElementById('form-pres-notes').value);
-      formData.append('patientId', api.getActivePatientId());
+      const validUntil = document.getElementById('form-pres-valid').value;
+      if (validUntil) formData.append('validUntil', validUntil);
+      formData.append('diagnosis', document.getElementById('form-pres-diag').value.trim());
+      formData.append('notes', document.getElementById('form-pres-notes').value.trim());
 
       try {
-        window.app.showToast('Uploading prescription securely...', 'info');
         await api.upload('/prescriptions/upload', formData);
-        window.app.showToast('Prescription uploaded and analyzed!', 'success');
+        window.app.showToast('Prescription uploaded to private storage.', 'success');
         closeModal();
         await this.loadPrescriptions();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
 
@@ -121,72 +134,83 @@ export const prescriptionsPage = {
   async loadPrescriptions() {
     const slot = document.getElementById('prescriptions-list-slot');
     const patientId = api.getActivePatientId();
+    const user = api.getUser();
+    const isOwner = user && patientId === user.id;
+    if (!slot) return;
+
+    if (!patientId) {
+      slot.innerHTML = renderEmptyState({
+        iconName: 'users',
+        title: 'No Patient Selected',
+        description: 'Select an authorized patient under Patients to view prescriptions.',
+      });
+      return;
+    }
 
     try {
       const res = await api.get('/prescriptions', { patientId });
       const prescriptions = res.prescriptions || [];
 
       if (prescriptions.length === 0) {
-        slot.innerHTML = `
-          <div style="grid-column:1/-1; background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:40px; text-align:center; color:var(--text-muted);">
-            No prescriptions uploaded yet.
-          </div>
-        `;
+        slot.innerHTML = renderEmptyState({
+          iconName: 'fileText',
+          title: 'No Prescriptions Uploaded',
+          description: 'Store prescription PDFs or images privately and link them to your medications.',
+          actionsHtml: isOwner ? '<button type="button" id="btn-empty-upload-pres" class="btn btn-primary btn-sm">Upload Prescription</button>' : '',
+        });
+        document.getElementById('btn-empty-upload-pres')?.addEventListener('click', () => {
+          document.getElementById('btn-open-upload-pres')?.click();
+        });
         return;
       }
 
-      let html = '';
-      prescriptions.forEach(p => {
-        const ocrSuggestions = p.ocr_data || [];
-
-        html += `
-          <div class="med-card">
+      slot.innerHTML = prescriptions.map(p => {
+        const isRevoked = p.status === 'revoked';
+        const suggestions = Array.isArray(p.ocr_data) ? p.ocr_data : [];
+        return `
+          <div class="med-card" style="${isRevoked ? 'opacity:0.72;' : ''}">
             <div>
               <div class="med-card-header">
-                <div class="med-icon" style="background:#fef3c7; color:#d97706;">📄</div>
-                <span class="status-badge status-taken">${p.status}</span>
+                <div class="med-icon">${icon('fileText', 18)}</div>
+                <span class="status-badge status-${escapeHtml(p.status)}">${escapeHtml(p.status)}</span>
               </div>
 
-              <div class="med-details" style="margin-top:14px;">
-                <h3>${p.doctor_name ? `Dr. ${p.doctor_name}` : 'Prescription Document'}</h3>
-                <p style="font-size:12px; color:var(--text-muted);">Date: ${p.prescription_date} | File: ${p.file_name || 'document'}</p>
-                ${p.diagnosis ? `<p style="margin-top:4px;"><strong>Diagnosis:</strong> ${p.diagnosis}</p>` : ''}
-                ${p.notes ? `<p style="font-size:12px; color:var(--text-secondary); margin-top:4px;">"${p.notes}"</p>` : ''}
+              <div class="med-details" style="margin-top:12px;">
+                <h3>${escapeHtml(p.doctor_name ? `Dr. ${p.doctor_name}` : 'Prescription Document')}</h3>
+                <p style="font-size:12px; color:var(--text-muted);">${escapeHtml(p.prescription_date)} • ${escapeHtml(p.file_name || 'document')}</p>
+                ${p.valid_until ? `<p style="font-size:12px; color:var(--text-muted);">Valid until: ${escapeHtml(p.valid_until)}</p>` : ''}
+                ${p.diagnosis ? `<p style="margin-top:6px;"><strong>Diagnosis:</strong> ${escapeHtml(p.diagnosis)}</p>` : ''}
+                ${p.notes ? `<p style="font-size:12.5px; color:var(--text-secondary); margin-top:6px;">${escapeHtml(p.notes)}</p>` : ''}
+                ${isRevoked && p.revoked_reason ? `<p style="font-size:12px; color:var(--status-missed-text); margin-top:6px;">Revoked: ${escapeHtml(p.revoked_reason)}</p>` : ''}
 
-                <!-- OCR Suggestions Preview -->
-                ${ocrSuggestions.length > 0 ? `
-                  <div style="margin-top:12px; padding:10px; background:var(--bg-surface-alt); border-radius:var(--radius-md); font-size:11px;">
-                    <strong style="color:var(--primary-600);">🤖 Detected Medications:</strong>
-                    <ul style="padding-left:16px; margin-top:4px;">
-                      ${ocrSuggestions.map(s => `<li>${s.name} ${s.dosage}</li>`).join('')}
+                ${suggestions.length > 0 ? `
+                  <div style="margin-top:12px; padding:10px 12px; background:var(--bg-surface-alt); border-radius:var(--radius-md); font-size:12px; border:1px solid var(--border-color);">
+                    <strong style="color:var(--primary-600);">Unverified Suggestions (from notes):</strong>
+                    <ul style="padding-left:18px; margin-top:4px;">
+                      ${suggestions.map(s => `<li>${escapeHtml(s.name)} ${escapeHtml(s.dosage)}</li>`).join('')}
                     </ul>
                   </div>
                 ` : ''}
               </div>
             </div>
 
-            <div style="display:flex; gap:8px; margin-top:16px;">
-              <button class="btn btn-primary btn-sm btn-view-pres" style="flex:1;" data-id="${p.id}">
-                🔒 View Secure Document
-              </button>
+            <div style="display:flex; gap:8px; margin-top:8px;">
+              ${!isRevoked ? `
+                <button type="button" class="btn btn-primary btn-sm btn-view-pres" style="flex:1;" data-id="${escapeHtml(p.id)}">${icon('lock', 14)} View Signed Link</button>
+                ${isOwner ? `<button type="button" class="btn btn-danger btn-sm btn-revoke-pres" data-id="${escapeHtml(p.id)}">Revoke</button>` : ''}
+              ` : '<span style="font-size:12px; color:var(--text-muted);">Document access revoked &amp; removed.</span>'}
             </div>
           </div>
         `;
-      });
+      }).join('');
 
-      slot.innerHTML = html;
-
-      // Bind View Document
-      document.querySelectorAll('.btn-view-pres').forEach(btn => {
-        btn.addEventListener('click', async (e) => {
+      slot.querySelectorAll('.btn-view-pres').forEach(btn => {
+        btn.addEventListener('click', async e => {
           const id = e.currentTarget.getAttribute('data-id');
           try {
-            window.app.showToast('Generating secure temporary view link...', 'info');
             const res = await api.get(`/prescriptions/${id}/view-url`);
             if (res.signedUrl) {
-              window.open(res.signedUrl, '_blank');
-            } else {
-              window.app.showToast('Document link generated (simulated private storage path).', 'info');
+              window.open(res.signedUrl, '_blank', 'noopener,noreferrer');
             }
           } catch (err) {
             window.app.showToast(err.message, 'error');
@@ -194,9 +218,34 @@ export const prescriptionsPage = {
         });
       });
 
+      slot.querySelectorAll('.btn-revoke-pres').forEach(btn => {
+        btn.addEventListener('click', async e => {
+          const id = e.currentTarget.getAttribute('data-id');
+          const resPrompt = await openPromptModal({
+            title: 'Revoke Prescription Access',
+            message: 'This revokes access and removes the private file from storage while keeping the audit record.',
+            label: 'Reason for revocation',
+            placeholder: 'e.g. Superseded by updated prescription',
+            confirmLabel: 'Revoke Document',
+            danger: true,
+          });
+          if (!resPrompt) return;
+          try {
+            await api.post(`/prescriptions/${id}/revoke`, { reason: resPrompt.value });
+            window.app.showToast('Prescription revoked and file removed.', 'success');
+            await this.loadPrescriptions();
+          } catch (err) {
+            window.app.showToast(err.message, 'error');
+          }
+        });
+      });
     } catch (err) {
-      slot.innerHTML = `<div style="color:#ef4444; padding:20px;">Failed to load prescriptions: ${err.message}</div>`;
+      slot.innerHTML = renderErrorState({
+        title: 'Unable to load prescriptions',
+        message: err.message,
+        retryId: 'btn-retry-pres',
+      });
+      document.getElementById('btn-retry-pres')?.addEventListener('click', () => this.loadPrescriptions());
     }
   },
 };
-

@@ -1,6 +1,7 @@
 import PDFDocument from 'pdfkit';
 import { supabaseAdmin } from '../config/supabase';
 import { analyticsService } from './analyticsService';
+import { sanitizeCsvCell } from '../utils/validation';
 
 export class ReportService {
   /**
@@ -42,16 +43,16 @@ export class ReportService {
     const rows = (doses || []).map(d => {
       const med = (d as any).medicines || {};
       return [
-        d.scheduled_date,
-        d.scheduled_time,
-        `"${med.name || ''}"`,
-        `"${med.brand_name || ''}"`,
-        `"${med.prescribed_dosage || ''}"`,
-        d.dose_quantity,
-        med.food_timing || '',
-        d.status,
-        d.confirmed_at || '',
-        `"${(d.skip_reason || '').replace(/"/g, '""')}"`,
+        sanitizeCsvCell(d.scheduled_date),
+        sanitizeCsvCell(d.scheduled_time),
+        sanitizeCsvCell(med.name || ''),
+        sanitizeCsvCell(med.brand_name || ''),
+        sanitizeCsvCell(med.prescribed_dosage || ''),
+        sanitizeCsvCell(d.dose_quantity),
+        sanitizeCsvCell(med.food_timing || ''),
+        sanitizeCsvCell(d.status),
+        sanitizeCsvCell(d.confirmed_at || ''),
+        sanitizeCsvCell(d.skip_reason || ''),
       ].join(',');
     });
 
@@ -95,7 +96,7 @@ export class ReportService {
       doc.text(`Overdue Doses: ${metrics.totalOverdue}`, 65, y + 40);
       doc.text(`Missed Confirmations: ${metrics.totalMissed}`, 300, y);
       doc.text(`Skipped Doses: ${metrics.totalSkipped}`, 300, y + 20);
-      doc.text(`Adherence Rate: ${metrics.adherencePercentage}%`, 300, y + 40);
+      doc.text(`Adherence Rate: ${metrics.adherencePercentage !== null ? `${metrics.adherencePercentage}%` : 'No scheduled doses'}`, 300, y + 40);
       doc.moveDown(4);
 
       // Medicine-wise table

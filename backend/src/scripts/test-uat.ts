@@ -876,7 +876,7 @@ async function runUAT() {
     });
 
     // 6.2 Verify private storage and signed URL expiry
-    const signedUrl = await prescriptionService.getSecureViewUrl(presDoc.file_url || '');
+    const signedUrl = await prescriptionService.getSecureViewUrl(presDoc.file_url || '', presDoc.patient_id);
     const hasExpiry = signedUrl.includes('token=') || signedUrl.includes('expires=') || signedUrl.includes('apiKey=');
 
     if (signedUrl.startsWith('http') && hasExpiry) {

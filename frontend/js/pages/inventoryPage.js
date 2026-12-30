@@ -1,73 +1,77 @@
 import { api } from '../api.js';
+import {
+  escapeHtml,
+  formatDateTimeShort,
+  icon,
+  renderEmptyState,
+  renderErrorState,
+} from '../utils.js';
 
 export const inventoryPage = {
   async render() {
     return `
       <div class="section-header">
         <div>
-          <h2 class="section-title"><span>📦</span> Medicine Inventory & Stock Tracking</h2>
-          <p style="font-size:13px; color:var(--text-muted); margin-top:2px;">
-            Automatic stock deduction upon dose confirmation, refill management, and estimated supply calculations.
-          </p>
+          <h2 class="section-title">${icon('package', 19)} Medicine Inventory</h2>
+          <p class="section-subtitle">Track on-hand quantities, atomic refills, adjustments, and dose deduction history.</p>
         </div>
       </div>
 
-      <!-- Stats Cards -->
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-header">
-            <span class="stat-label">Total Medicines</span>
-            <div class="stat-icon" style="background:#e0f2fe; color:#0284c7;">📦</div>
+            <span class="stat-label">Tracked Medicines</span>
+            <div class="stat-icon tone-info">${icon('package', 16)}</div>
           </div>
-          <div class="stat-value" id="inv-stat-total">--</div>
-          <div class="stat-footer">Tracked in inventory</div>
+          <div class="stat-value" id="inv-stat-total">—</div>
+          <div class="stat-footer">Active inventory records</div>
         </div>
-
         <div class="stat-card">
           <div class="stat-header">
             <span class="stat-label">Low Stock</span>
-            <div class="stat-icon" style="background:#fef3c7; color:#d97706;">⚠️</div>
+            <div class="stat-icon tone-warning">${icon('alert', 16)}</div>
           </div>
-          <div class="stat-value" id="inv-stat-low" style="color:#d97706;">--</div>
-          <div class="stat-footer">Below threshold</div>
+          <div class="stat-value" id="inv-stat-low">—</div>
+          <div class="stat-footer">At or below threshold</div>
         </div>
-
         <div class="stat-card">
           <div class="stat-header">
             <span class="stat-label">Out of Stock</span>
-            <div class="stat-icon" style="background:#fee2e2; color:#dc2626;">🚨</div>
+            <div class="stat-icon tone-danger">${icon('alert', 16)}</div>
           </div>
-          <div class="stat-value" id="inv-stat-out" style="color:#dc2626;">--</div>
-          <div class="stat-footer">Refill immediately</div>
+          <div class="stat-value" id="inv-stat-out">—</div>
+          <div class="stat-footer">Needs refill</div>
         </div>
       </div>
 
-      <!-- Inventory Table -->
-      <div style="background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:24px; margin-bottom:32px;">
-        <h3 style="font-size:16px; font-weight:700; margin-bottom:16px;">Current Stock & Supply Projections</h3>
+      <div class="surface-card" style="margin-bottom:22px;">
+        <div class="surface-card-header">
+          <h3 class="surface-card-title">Current Stock Levels</h3>
+        </div>
         <div class="table-responsive">
           <table class="data-table">
             <thead>
               <tr>
-                <th>Medicine Name</th>
-                <th>Dosage & Type</th>
-                <th>Available Stock</th>
-                <th>Est. Daily Use</th>
-                <th>Supply Remaining</th>
+                <th>Medicine</th>
+                <th>Dosage &amp; Form</th>
+                <th>Available</th>
+                <th>Daily Use</th>
+                <th>Supply Est.</th>
                 <th>Threshold</th>
                 <th style="text-align:right;">Actions</th>
               </tr>
             </thead>
             <tbody id="inventory-table-body">
-              <tr><td colspan="7" style="text-align:center; padding:30px;">Loading inventory...</td></tr>
+              <tr><td colspan="7" style="text-align:center; padding:28px; color:var(--text-muted);">Loading inventory...</td></tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- Inventory Transactions History -->
-      <div style="background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:24px;">
-        <h3 style="font-size:16px; font-weight:700; margin-bottom:16px;">Recent Stock Transactions (Dose Deductions & Refills)</h3>
+      <div class="surface-card">
+        <div class="surface-card-header">
+          <h3 class="surface-card-title">Recent Stock Transactions</h3>
+        </div>
         <div class="table-responsive">
           <table class="data-table">
             <thead>
@@ -77,46 +81,47 @@ export const inventoryPage = {
                 <th>Type</th>
                 <th>Change</th>
                 <th>Balance After</th>
-                <th>Reference / Reason</th>
+                <th>Reference</th>
               </tr>
             </thead>
             <tbody id="transactions-table-body">
-              <tr><td colspan="6" style="text-align:center; padding:30px;">Loading transactions...</td></tr>
+              <tr><td colspan="6" style="text-align:center; padding:28px; color:var(--text-muted);">Loading transactions...</td></tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- Refill Modal -->
-      <div class="modal-backdrop" id="refill-modal">
-        <div class="modal-content" style="max-width:480px;">
+      <div class="modal-backdrop" id="stock-modal">
+        <div class="modal-content" style="max-width:460px;">
           <div class="modal-header">
-            <h3>Refill Medicine Stock</h3>
-            <button class="btn-icon" id="btn-close-refill-modal">✕</button>
+            <h3 id="stock-modal-title">Refill Stock</h3>
+            <button type="button" class="btn-icon" id="btn-close-stock-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
-          <form id="refill-form">
+          <form id="stock-form">
             <div class="modal-body">
-              <input type="hidden" id="refill-med-id" />
+              <input type="hidden" id="stock-med-id" />
+              <input type="hidden" id="stock-mode" value="refill" />
               <div class="form-group">
                 <label class="form-label">Medicine</label>
-                <input type="text" id="refill-med-name" class="form-control" readonly style="background:var(--bg-surface-alt);" />
+                <input type="text" id="stock-med-name" class="form-control" readonly />
               </div>
               <div class="form-group">
-                <label class="form-label">Quantity to Add *</label>
-                <input type="number" id="refill-qty" class="form-control" min="1" value="30" required />
+                <label class="form-label" id="stock-qty-label">Quantity to Add *</label>
+                <input type="number" id="stock-qty" class="form-control" step="1" required />
+                <span class="form-hint" id="stock-qty-hint">Enter a positive number of units purchased.</span>
               </div>
               <div class="form-group">
-                <label class="form-label">Update Low-Stock Alert Threshold (Optional)</label>
-                <input type="number" id="refill-threshold" class="form-control" min="1" placeholder="Leave empty to keep current" />
+                <label class="form-label">Low-Stock Threshold (Optional)</label>
+                <input type="number" id="stock-threshold" class="form-control" min="0" placeholder="Leave unchanged" />
               </div>
-              <div class="form-group">
-                <label class="form-label">Refill Notes</label>
-                <input type="text" id="refill-note" class="form-control" placeholder="Purchased 1 strip / bottle from pharmacy" />
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label">Reference Note</label>
+                <input type="text" id="stock-note" class="form-control" placeholder="e.g. Pharmacy refill receipt #104" />
               </div>
             </div>
             <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" id="btn-cancel-refill">Cancel</button>
-              <button type="submit" class="btn btn-primary">Confirm Refill</button>
+              <button type="button" class="btn btn-secondary" id="btn-cancel-stock">Cancel</button>
+              <button type="submit" class="btn btn-primary" id="btn-submit-stock">Save Stock Update</button>
             </div>
           </form>
         </div>
@@ -125,31 +130,40 @@ export const inventoryPage = {
   },
 
   async init() {
-    const modal = document.getElementById('refill-modal');
-    const btnClose = document.getElementById('btn-close-refill-modal');
-    const btnCancel = document.getElementById('btn-cancel-refill');
-    const refillForm = document.getElementById('refill-form');
+    const modal = document.getElementById('stock-modal');
+    const closeModal = () => modal?.classList.remove('active');
+    document.getElementById('btn-close-stock-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-cancel-stock')?.addEventListener('click', closeModal);
 
-    const closeModal = () => modal.classList.remove('active');
-    btnClose?.addEventListener('click', closeModal);
-    btnCancel?.addEventListener('click', closeModal);
-
-    refillForm?.addEventListener('submit', async (e) => {
+    document.getElementById('stock-form')?.addEventListener('submit', async e => {
       e.preventDefault();
-      const medicineId = document.getElementById('refill-med-id').value;
-      const quantity = Number(document.getElementById('refill-qty').value);
-      const note = document.getElementById('refill-note').value;
-      const newThreshold = document.getElementById('refill-threshold').value;
+      const mode = document.getElementById('stock-mode').value;
+      const medicineId = document.getElementById('stock-med-id').value;
+      const qty = Number(document.getElementById('stock-qty').value);
+      const note = document.getElementById('stock-note').value.trim();
+      const rawThreshold = document.getElementById('stock-threshold').value;
+      const patientId = api.getActivePatientId();
 
       try {
-        window.app.showToast('Adding stock refill...', 'info');
-        await api.post('/inventory/refill', {
-          medicineId,
-          quantity,
-          note,
-          newThreshold: newThreshold ? Number(newThreshold) : undefined,
-        });
-        window.app.showToast('Stock refilled successfully!', 'success');
+        if (mode === 'refill') {
+          await api.post('/inventory/refill', {
+            patientId,
+            medicineId,
+            quantity: qty,
+            note,
+            newThreshold: rawThreshold !== '' ? Number(rawThreshold) : undefined,
+          });
+          window.app.showToast('Stock refilled.', 'success');
+        } else {
+          await api.post('/inventory/adjust', {
+            patientId,
+            medicineId,
+            quantityChange: qty,
+            note,
+            newThreshold: rawThreshold !== '' ? Number(rawThreshold) : undefined,
+          });
+          window.app.showToast('Stock adjusted.', 'success');
+        }
         closeModal();
         await this.loadInventory();
       } catch (err) {
@@ -164,6 +178,12 @@ export const inventoryPage = {
     const tableBody = document.getElementById('inventory-table-body');
     const txBody = document.getElementById('transactions-table-body');
     const patientId = api.getActivePatientId();
+    if (!tableBody || !txBody) return;
+
+    if (!patientId) {
+      tableBody.innerHTML = `<tr><td colspan="7">${renderEmptyState({ iconName: 'users', title: 'No Patient Selected', description: 'Select a patient account to manage inventory.' })}</td></tr>`;
+      return;
+    }
 
     try {
       const res = await api.get('/inventory', { patientId });
@@ -174,87 +194,85 @@ export const inventoryPage = {
       document.getElementById('inv-stat-out').textContent = summary.outOfStockCount;
 
       if (!inventory || inventory.length === 0) {
-        tableBody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:30px; color:var(--text-muted);">No inventory records found.</td></tr>`;
+        tableBody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:28px; color:var(--text-muted);">No inventory records yet. Add a medicine to begin tracking stock.</td></tr>`;
       } else {
-        let html = '';
-        inventory.forEach(item => {
+        tableBody.innerHTML = inventory.map(item => {
           const med = item.medicines || {};
-          const isLow = item.isLowStock;
-          const isOut = item.isOutOfStock;
-
-          let badgeHtml = '';
-          if (isOut) {
-            badgeHtml = `<span class="stock-tag-low" style="background:#fee2e2; color:#b91c1c;">Out of Stock</span>`;
-          } else if (isLow) {
-            badgeHtml = `<span class="stock-tag-low">~${item.estimatedRemainingDays} days left</span>`;
+          const dailyStr = item.dailyConsumption !== null && item.dailyConsumption !== undefined
+            ? `${Number(item.dailyConsumption).toFixed(1)} / day`
+            : 'No schedule';
+          let badgeHtml;
+          if (item.isOutOfStock) {
+            badgeHtml = '<span class="stock-tag-low">Out of stock</span>';
+          } else if (item.estimatedRemainingDays === null || item.estimatedRemainingDays === undefined) {
+            badgeHtml = '<span class="meta-chip">N/A</span>';
+          } else if (item.isLowStock) {
+            badgeHtml = `<span class="stock-tag-low">~${item.estimatedRemainingDays}d left</span>`;
           } else {
-            badgeHtml = `<span class="stock-tag-good">~${item.estimatedRemainingDays} days left</span>`;
+            badgeHtml = `<span class="stock-tag-good">~${item.estimatedRemainingDays}d left</span>`;
           }
 
-          html += `
+          return `
             <tr>
               <td>
-                <strong>${med.name || 'Medicine'}</strong>
-                ${med.brand_name ? `<div style="font-size:12px; color:var(--text-muted);">${med.brand_name}</div>` : ''}
+                <a href="#medicine/${escapeHtml(item.medicine_id)}" style="font-weight:700;">${escapeHtml(med.name || 'Medicine')}</a>
+                ${med.brand_name ? `<div style="font-size:12px; color:var(--text-muted);">${escapeHtml(med.brand_name)}</div>` : ''}
               </td>
-              <td>${med.prescribed_dosage || ''} (${med.medicine_type || 'tablet'})</td>
-              <td>
-                <span style="font-size:16px; font-weight:700; color:${isLow ? '#dc2626' : 'var(--text-primary)'};">${item.current_stock}</span>
-                <span style="font-size:12px; color:var(--text-muted);">${item.unit_name}</span>
+              <td>${escapeHtml(med.prescribed_dosage || '')} • ${escapeHtml(med.medicine_type || 'unit')}</td>
+              <td style="font-variant-numeric:tabular-nums;">
+                <strong style="color:${item.isLowStock ? 'var(--status-overdue-text)' : 'var(--text-primary)'};">${escapeHtml(item.current_stock)}</strong>
+                <span style="font-size:12px; color:var(--text-muted);"> ${escapeHtml(item.unit_name)}</span>
               </td>
-              <td>${Number(item.dailyConsumption).toFixed(1)} / day</td>
+              <td>${escapeHtml(dailyStr)}</td>
               <td>${badgeHtml}</td>
-              <td>${item.low_stock_threshold} ${item.unit_name}</td>
-              <td style="text-align:right;">
-                <button class="btn btn-secondary btn-sm btn-open-refill" data-id="${item.medicine_id}" data-name="${med.name}" data-thresh="${item.low_stock_threshold}">
-                  + Refill
-                </button>
+              <td>${escapeHtml(item.low_stock_threshold)} ${escapeHtml(item.unit_name)}</td>
+              <td style="text-align:right; white-space:nowrap;">
+                <button type="button" class="btn btn-primary btn-sm btn-open-stock" data-mode="refill" data-id="${escapeHtml(item.medicine_id)}" data-name="${escapeHtml(med.name || 'Medicine')}" data-thresh="${escapeHtml(item.low_stock_threshold)}">Refill</button>
+                <button type="button" class="btn btn-outline btn-sm btn-open-stock" data-mode="adjust" data-id="${escapeHtml(item.medicine_id)}" data-name="${escapeHtml(med.name || 'Medicine')}" data-thresh="${escapeHtml(item.low_stock_threshold)}">Adjust</button>
               </td>
             </tr>
           `;
-        });
-        tableBody.innerHTML = html;
+        }).join('');
 
-        // Bind Refill buttons
-        document.querySelectorAll('.btn-open-refill').forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            const medId = e.currentTarget.getAttribute('data-id');
-            const medName = e.currentTarget.getAttribute('data-name');
-            const thresh = e.currentTarget.getAttribute('data-thresh');
-
-            document.getElementById('refill-med-id').value = medId;
-            document.getElementById('refill-med-name').value = medName;
-            document.getElementById('refill-threshold').value = thresh;
-            document.getElementById('refill-modal').classList.add('active');
+        tableBody.querySelectorAll('.btn-open-stock').forEach(btn => {
+          btn.addEventListener('click', e => {
+            const mode = e.currentTarget.getAttribute('data-mode');
+            document.getElementById('stock-mode').value = mode;
+            document.getElementById('stock-med-id').value = e.currentTarget.getAttribute('data-id');
+            document.getElementById('stock-med-name').value = e.currentTarget.getAttribute('data-name');
+            document.getElementById('stock-threshold').value = e.currentTarget.getAttribute('data-thresh');
+            document.getElementById('stock-note').value = '';
+            document.getElementById('stock-qty').value = mode === 'refill' ? '30' : '0';
+            document.getElementById('stock-modal-title').textContent = mode === 'refill' ? 'Refill Stock' : 'Adjust Stock Balance';
+            document.getElementById('stock-qty-label').textContent = mode === 'refill' ? 'Quantity to Add *' : 'Quantity Delta (+/-) *';
+            document.getElementById('stock-qty-hint').textContent = mode === 'refill'
+              ? 'Enter a positive quantity added from a refill.'
+              : 'Use a negative number to deduct damaged/lost units, or positive to add.';
+            document.getElementById('stock-modal')?.classList.add('active');
           });
         });
       }
 
-      // Render transactions
       if (!recentTransactions || recentTransactions.length === 0) {
-        txBody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:30px; color:var(--text-muted);">No transactions recorded yet.</td></tr>`;
+        txBody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:28px; color:var(--text-muted);">No stock transactions recorded yet.</td></tr>`;
       } else {
-        let txHtml = '';
-        recentTransactions.forEach(tx => {
-          const isDeduction = tx.quantity_change < 0;
-          const medName = tx.medicines?.name || 'Medicine';
-          txHtml += `
+        txBody.innerHTML = recentTransactions.map(tx => {
+          const isNeg = Number(tx.quantity_change) < 0;
+          return `
             <tr>
-              <td>${new Date(tx.created_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</td>
-              <td><strong>${medName}</strong></td>
-              <td><span class="status-badge ${isDeduction ? 'status-pending' : 'status-taken'}">${tx.transaction_type.replace('_', ' ')}</span></td>
-              <td style="font-weight:700; color:${isDeduction ? '#dc2626' : '#16a34a'};">${tx.quantity_change > 0 ? `+${tx.quantity_change}` : tx.quantity_change}</td>
-              <td><strong>${tx.balance_after}</strong></td>
-              <td style="color:var(--text-secondary);">${tx.reference_note || '--'}</td>
+              <td>${escapeHtml(formatDateTimeShort(tx.created_at))}</td>
+              <td><strong>${escapeHtml(tx.medicines?.name || 'Medicine')}</strong></td>
+              <td><span class="meta-chip">${escapeHtml(String(tx.transaction_type || '').replace(/_/g, ' '))}</span></td>
+              <td style="font-weight:700; color:${isNeg ? '#dc2626' : '#059669'}; font-variant-numeric:tabular-nums;">${Number(tx.quantity_change) > 0 ? `+${tx.quantity_change}` : tx.quantity_change}</td>
+              <td style="font-variant-numeric:tabular-nums;"><strong>${escapeHtml(tx.balance_after)}</strong></td>
+              <td style="color:var(--text-secondary);">${escapeHtml(tx.reference_note || '—')}</td>
             </tr>
           `;
-        });
-        txBody.innerHTML = txHtml;
+        }).join('');
       }
-
     } catch (err) {
-      tableBody.innerHTML = `<tr><td colspan="7" style="color:#ef4444; padding:20px;">Failed to load inventory: ${err.message}</td></tr>`;
+      tableBody.innerHTML = `<tr><td colspan="7">${renderErrorState({ title: 'Unable to load inventory', message: err.message, retryId: 'btn-retry-inv' })}</td></tr>`;
+      document.getElementById('btn-retry-inv')?.addEventListener('click', () => this.loadInventory());
     }
   },
 };
-

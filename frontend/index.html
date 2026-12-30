@@ -3,12 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MediTrack – Smart Medicine Management & Medication Adherence</title>
-  
-  <!-- Favicon / Meta -->
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💊</text></svg>">
-  
-  <!-- CSS Stylesheets -->
+  <title>MediTrack — Medication Management & Adherence Platform</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230f766e'/><path d='M16 9v14M9 16h14' stroke='white' stroke-width='3' stroke-linecap='round'/></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="css/variables.css" />
   <link rel="stylesheet" href="css/base.css" />
   <link rel="stylesheet" href="css/components.css" />
@@ -20,115 +19,72 @@
     <aside class="sidebar" id="main-sidebar">
       <div class="sidebar-header">
         <a href="#dashboard" class="brand-logo">
-          <div class="brand-icon">M</div>
-          <span class="brand-text">MediTrack</span>
+          <div class="brand-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+          </div>
+          <div class="brand-text-wrap">
+            <span class="brand-text">MediTrack</span>
+            <span class="brand-sub">Care Platform</span>
+          </div>
         </a>
       </div>
 
-      <nav class="sidebar-nav">
-        <a href="#dashboard" class="nav-item active" data-page="dashboard">
-          <span class="nav-icon">📊</span>
-          <span>Dashboard</span>
-        </a>
-        <a href="#medicines" class="nav-item" data-page="medicines">
-          <span class="nav-icon">💊</span>
-          <span>My Medicines</span>
-        </a>
-        <a href="#schedule" class="nav-item" data-page="schedule">
-          <span class="nav-icon">⏰</span>
-          <span>Today's Schedule</span>
-        </a>
-        <a href="#calendar" class="nav-item" data-page="calendar">
-          <span class="nav-icon">🗓️</span>
-          <span>Calendar & History</span>
-        </a>
-        <a href="#inventory" class="nav-item" data-page="inventory">
-          <span class="nav-icon">📦</span>
-          <span>Medicine Inventory</span>
-        </a>
-        <a href="#analytics" class="nav-item" data-page="analytics">
-          <span class="nav-icon">📈</span>
-          <span>Adherence Analytics</span>
-        </a>
-        <a href="#prescriptions" class="nav-item" data-page="prescriptions">
-          <span class="nav-icon">📋</span>
-          <span>Prescriptions</span>
-        </a>
-        <a href="#caretakers" class="nav-item" data-page="caretakers">
-          <span class="nav-icon">🛡️</span>
-          <span>Caretakers</span>
-        </a>
-        <a href="#notifications" class="nav-item" data-page="notifications">
-          <span class="nav-icon">🔔</span>
-          <span>Notifications</span>
-        </a>
-        <a href="#settings" class="nav-item" data-page="settings">
-          <span class="nav-icon">⚙️</span>
-          <span>Settings</span>
-        </a>
-        <a href="#profile" class="nav-item" data-page="profile">
-          <span class="nav-icon">👤</span>
-          <span>My Profile</span>
-        </a>
+      <nav class="sidebar-nav" id="sidebar-nav-list">
+        <!-- Populated by app.js using crisp SVG icons and role-scoped links -->
       </nav>
 
       <div class="sidebar-footer">
         <a href="#profile" class="user-snippet">
           <div class="user-avatar" id="sidebar-user-avatar">M</div>
           <div class="user-meta">
-            <span class="user-name" id="sidebar-user-name">Loading...</span>
+            <span class="user-name" id="sidebar-user-name">Account</span>
             <span class="user-role-badge" id="sidebar-user-role">Patient</span>
           </div>
         </a>
-        <button id="btn-logout" title="Sign Out" style="color:var(--text-muted); font-size:16px;">
-          🚪
+        <button id="btn-logout" class="btn-icon" title="Sign Out" aria-label="Sign Out" style="width:32px; height:32px;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
         </button>
       </div>
     </aside>
 
     <!-- Main Content Wrapper -->
-    <div class="main-wrapper">
-      <!-- Top Sticky Header -->
+    <div class="main-wrapper" id="main-wrapper">
       <header class="top-header" id="main-header">
-        <div style="display:flex; align-items:center; gap:12px;">
-          <button class="btn-icon mobile-menu-toggle" id="btn-toggle-menu" title="Toggle Navigation Menu">
-            ☰
+        <div style="display:flex; align-items:center; gap:12px; min-width:0;">
+          <button class="btn-icon mobile-menu-toggle" id="btn-toggle-menu" title="Toggle Navigation" aria-label="Toggle Navigation">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>
+            </svg>
           </button>
           <div class="header-title-box">
             <h1 id="header-page-title">Dashboard</h1>
-            <p>Real-time medication tracking & adherence monitoring</p>
+            <p id="header-page-subtitle">Medication tracking &amp; adherence overview</p>
           </div>
         </div>
 
         <div class="header-actions">
-          <!-- Dark Mode Toggle -->
-          <button class="btn-icon" id="btn-toggle-theme" title="Toggle Light/Dark Theme">
-            🌓
-          </button>
-
-          <!-- Notification Bell -->
-          <a href="#notifications" class="btn-icon" title="Notifications">
-            🔔
+          <button class="btn-icon" id="btn-toggle-theme" title="Toggle Light/Dark Theme" aria-label="Toggle Light/Dark Theme"></button>
+          <a href="#notifications" class="btn-icon" title="Notifications" aria-label="Notifications">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+            </svg>
             <span class="badge-dot" id="notif-badge-dot" style="display:none;"></span>
           </a>
         </div>
       </header>
 
-      <!-- Sidebar Backdrop for Mobile Drawer -->
       <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
 
-      <!-- Main Page View Container -->
-      <main class="page-container" id="main-content-slot">
-        <!-- SPA Pages are dynamically rendered here -->
-      </main>
+      <main class="page-container" id="main-content-slot"></main>
     </div>
   </div>
 
-  <!-- Global Toast Notification Container -->
   <div class="toast-container" id="toast-container"></div>
 
-  <!-- Main JavaScript Bundle -->
   <script type="module" src="js/app.js"></script>
 </body>
 </html>
-

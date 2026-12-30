@@ -22,6 +22,7 @@ router.use(requireAuth);
 router.post('/upload', upload.single('prescriptionFile'), (req, res) => prescriptionController.upload(req, res));
 router.get('/', (req, res) => prescriptionController.list(req, res));
 router.get('/:id/view-url', (req, res) => prescriptionController.getSecureUrl(req, res));
+router.post('/:id/revoke', (req, res) => prescriptionController.revoke(req, res));
 
 export default router;
 

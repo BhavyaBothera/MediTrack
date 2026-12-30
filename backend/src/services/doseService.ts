@@ -7,6 +7,7 @@ import {
   isValidTrustedSyntheticCapability,
 } from '../notifications/syntheticTestBoundary';
 import { ScheduledDose } from '../types';
+import { getTodayInTimezone, safeTimezone } from '../utils/timezone';
 
 export class DoseService {
   private client: any;
@@ -34,9 +35,17 @@ export class DoseService {
    * Automatically ensures doses are generated for today if not already present.
    */
   async getDailyDoses(patientId: string, targetDateStr?: string): Promise<ScheduledDose[]> {
-    const targetDate = targetDateStr || new Date().toISOString().split('T')[0];
+    let targetDate = targetDateStr;
+    if (!targetDate) {
+      const { data: profile } = await this.client
+        .from('profiles')
+        .select('timezone')
+        .eq('id', patientId)
+        .maybeSingle();
+      targetDate = getTodayInTimezone(safeTimezone(profile?.timezone));
+    }
 
-    // Ensure doses for today exist
+    // Ensure doses for target date exist
     await this.schedService.generateDailyDoses(patientId, targetDate);
 
     const { data: doses, error } = await this.client
@@ -113,7 +122,6 @@ export class DoseService {
         status: 'taken',
         confirmed_at: now,
         confirmed_by: performedBy,
-        late_confirmation_notified: dose.caretaker_alert_sent ? true : dose.late_confirmation_notified,
       })
       .eq('id', doseId)
       .neq('status', 'taken')
@@ -135,7 +143,7 @@ export class DoseService {
     }
 
     // 3. Log event in medication_logs
-    await this.client.from('medication_logs').insert({
+    const { error: logErr } = await this.client.from('medication_logs').insert({
       dose_id: dose.id,
       medicine_id: dose.medicine_id,
       patient_id: dose.patient_id,
@@ -145,13 +153,25 @@ export class DoseService {
       new_status: 'taken',
       notes: notes || (previousStatus === 'overdue' ? 'Confirmed after grace period' : 'Taken on schedule'),
     });
+    if (logErr) {
+      console.warn('[DoseService] Warning recording marked_taken audit log:', logErr.message);
+    }
 
-    // 4. Deduct inventory safely (idempotent)
-    await this.invService.deductStockForDose(updatedDose, performedBy);
+    // 4. Coordinate stock deduction separately and idempotently (does not roll back dose confirmation)
+    const stockDeducted = await this.invService.deductStockForDose(updatedDose, performedBy);
+    if (!stockDeducted) {
+      console.warn(`[DoseService] Dose ${dose.id} confirmed, stock deduction could not be completed.`);
+    }
 
-    // 5. If an overdue alert was already sent to caretakers, send follow-up confirmation update
+    // 5. If an overdue alert was already sent, notify caretakers THEN mark notified on success
     if (dose.caretaker_alert_sent && !dose.late_confirmation_notified) {
-      await this.sendLateConfirmationToCaretakers(updatedDose);
+      const notified = await this.sendLateConfirmationToCaretakers(updatedDose);
+      if (notified) {
+        await this.client
+          .from('scheduled_doses')
+          .update({ late_confirmation_notified: true })
+          .eq('id', doseId);
+      }
     }
 
     return {
@@ -259,11 +279,11 @@ export class DoseService {
   /**
    * Sends late confirmation update to caretakers
    */
-  private async sendLateConfirmationToCaretakers(dose: any): Promise<void> {
-    const medName = dose.medicines?.name || 'Medicine';
-    const message = `UPDATE: Scheduled medicine "${medName}" (scheduled for ${dose.scheduled_time}) has now been confirmed as TAKEN.`;
+  private async sendLateConfirmationToCaretakers(dose: any): Promise<boolean> {
+    const medName = dose.medicines?.name || 'scheduled medication';
+    const message = `UPDATE: ${medName} (scheduled for ${dose.scheduled_time}) has been confirmed as TAKEN.`;
 
-    const { data: caretakers } = await this.client
+    const { data: caretakers, error } = await this.client
       .from('patient_caretaker_relationships')
       .select(`
         caretaker_id,
@@ -275,32 +295,46 @@ export class DoseService {
       .eq('patient_id', dose.patient_id)
       .eq('status', 'accepted');
 
-    if (caretakers) {
-      const notifiedCaretakers = new Set<string>();
-      for (const c of caretakers) {
-        if (!c.caretaker_id || notifiedCaretakers.has(c.caretaker_id)) continue;
-        notifiedCaretakers.add(c.caretaker_id);
-        const rawPerms = (c as any).caretaker_permissions;
-        const perms = Array.isArray(rawPerms) ? rawPerms[0] : rawPerms;
-        const payload = {
-          recipientId: c.caretaker_id,
-          patientId: dose.patient_id,
-          doseId: dose.id,
-          medicineId: dose.medicine_id,
-          type: 'caretaker_late_confirmation' as const,
-          title: `Medication Confirmed: ${medName}`,
-          message,
-          severity: 'info' as const,
-          channelsOverride: perms?.notification_channels,
-        };
+    if (error) {
+      console.warn('[DoseService] Failed fetching caretakers for late confirmation:', error.message);
+      return false;
+    }
 
+    if (!caretakers || caretakers.length === 0) return true;
+
+    let allDispatched = true;
+    const notifiedCaretakers = new Set<string>();
+    for (const c of caretakers) {
+      if (!c.caretaker_id || notifiedCaretakers.has(c.caretaker_id)) continue;
+      const rawPerms = (c as any).caretaker_permissions;
+      const perms = Array.isArray(rawPerms) ? rawPerms[0] : rawPerms;
+      if (perms?.can_receive_overdue_alerts === false) continue;
+
+      notifiedCaretakers.add(c.caretaker_id);
+      const payload = {
+        recipientId: c.caretaker_id,
+        patientId: dose.patient_id,
+        doseId: dose.id,
+        medicineId: dose.medicine_id,
+        type: 'caretaker_late_confirmation' as const,
+        title: 'Medication Dose Confirmed',
+        message,
+        severity: 'info' as const,
+        channelsOverride: perms?.notification_channels,
+      };
+
+      try {
         if (this.syntheticCapability && isValidTrustedSyntheticCapability(this.syntheticCapability)) {
           await this.notifier.notifySyntheticTest(payload, this.syntheticCapability);
         } else {
           await this.notifier.notifyUser(payload);
         }
+      } catch (err: any) {
+        allDispatched = false;
+        console.warn('[DoseService] Late confirmation dispatch failed:', err?.message || err);
       }
     }
+    return allDispatched;
   }
 }
 

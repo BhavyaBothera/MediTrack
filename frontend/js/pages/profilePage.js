@@ -1,61 +1,89 @@
 import { api } from '../api.js';
+import { escapeHtml, icon } from '../utils.js';
+
+const TIMEZONES = [
+  'Asia/Kolkata',
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Berlin',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Australia/Sydney',
+];
 
 export const profilePage = {
   async render() {
-    const user = api.getUser();
+    const user = api.getUser() || {};
+    const currentTz = user.timezone || 'Asia/Kolkata';
+    const tzOptions = TIMEZONES.includes(currentTz) ? TIMEZONES : [currentTz, ...TIMEZONES];
+
     return `
       <div class="section-header">
         <div>
-          <h2 class="section-title"><span>👤</span> User Profile & Emergency Contacts</h2>
-          <p style="font-size:13px; color:var(--text-muted); margin-top:2px;">
-            Manage your personal profile details, configured timezone, and primary emergency contact.
-          </p>
+          <h2 class="section-title">${icon('user', 19)} Profile &amp; Emergency Contact</h2>
+          <p class="section-subtitle">Manage your identity details, scheduling timezone, and emergency contact information.</p>
         </div>
       </div>
 
-      <div style="background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:32px; max-width:680px;">
+      <div class="surface-card" style="max-width:720px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding-bottom:18px; margin-bottom:20px; border-bottom:1px solid var(--border-color);">
+          <div style="display:flex; align-items:center; gap:12px;">
+            <div class="user-avatar" style="width:46px; height:46px; font-size:18px;">${escapeHtml((user.full_name || user.email || 'M').charAt(0).toUpperCase())}</div>
+            <div>
+              <div style="font-size:16px; font-weight:700;">${escapeHtml(user.full_name || 'User')}</div>
+              <div style="font-size:12.5px; color:var(--text-muted);">${escapeHtml(user.email || '')}</div>
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="meta-chip" style="text-transform:capitalize;">Role: ${escapeHtml(user.role || 'patient')}</span>
+            <span class="status-badge status-active">${user.is_active === false ? 'inactive' : 'active'}</span>
+          </div>
+        </div>
+
         <form id="profile-form">
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">Full Name *</label>
-              <input type="text" id="prof-name" class="form-control" value="${user?.full_name || ''}" required />
+              <label class="form-label" for="prof-name">Full Name *</label>
+              <input type="text" id="prof-name" class="form-control" value="${escapeHtml(user.full_name || '')}" required minlength="2" />
             </div>
             <div class="form-group">
-              <label class="form-label">Email Address</label>
-              <input type="email" id="prof-email" class="form-control" value="${user?.email || ''}" disabled style="background:var(--bg-surface-alt);" />
+              <label class="form-label" for="prof-email">Email Address</label>
+              <input type="email" id="prof-email" class="form-control" value="${escapeHtml(user.email || '')}" disabled />
+              <span class="form-hint">Email and role changes require server-side verification.</span>
             </div>
           </div>
 
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">Phone Number</label>
-              <input type="tel" id="prof-phone" class="form-control" value="${user?.phone || ''}" placeholder="+91 98765 43210" />
+              <label class="form-label" for="prof-phone">Phone Number</label>
+              <input type="tel" id="prof-phone" class="form-control" value="${escapeHtml(user.phone || '')}" placeholder="+91 ..." />
             </div>
             <div class="form-group">
-              <label class="form-label">Timezone *</label>
+              <label class="form-label" for="prof-tz">Timezone *</label>
               <select id="prof-tz" class="form-select">
-                <option value="Asia/Kolkata" selected>Asia/Kolkata (IST - Default)</option>
-                <option value="UTC">UTC</option>
-                <option value="America/New_York">America/New_York (EST)</option>
-                <option value="Europe/London">Europe/London (GMT)</option>
+                ${tzOptions.map(tz => `<option value="${escapeHtml(tz)}" ${tz === currentTz ? 'selected' : ''}>${escapeHtml(tz)}</option>`).join('')}
               </select>
             </div>
           </div>
 
-          <h3 style="font-size:15px; font-weight:700; margin:20px 0 12px; color:var(--text-primary);">Emergency Contact Details</h3>
+          <h3 style="font-size:14.5px; font-weight:700; margin:18px 0 12px;">Emergency Contact</h3>
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">Contact Person Name</label>
-              <input type="text" id="prof-emg-name" class="form-control" value="${user?.emergency_contact_name || ''}" placeholder="Ananya Sharma (Daughter)" />
+              <label class="form-label" for="prof-emg-name">Contact Name</label>
+              <input type="text" id="prof-emg-name" class="form-control" value="${escapeHtml(user.emergency_contact_name || '')}" placeholder="Optional" />
             </div>
             <div class="form-group">
-              <label class="form-label">Contact Person Phone</label>
-              <input type="tel" id="prof-emg-phone" class="form-control" value="${user?.emergency_contact_phone || ''}" placeholder="+91 98765 43211" />
+              <label class="form-label" for="prof-emg-phone">Contact Phone</label>
+              <input type="tel" id="prof-emg-phone" class="form-control" value="${escapeHtml(user.emergency_contact_phone || '')}" placeholder="+91 ..." />
             </div>
           </div>
 
-          <div style="margin-top:24px; display:flex; justify-content:flex-end;">
-            <button type="submit" class="btn btn-primary">Save Profile Changes</button>
+          <div style="margin-top:20px; display:flex; justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary" id="btn-save-profile">Save Profile</button>
           </div>
         </form>
       </div>
@@ -63,32 +91,29 @@ export const profilePage = {
   },
 
   async init() {
-    const form = document.getElementById('profile-form');
-    form?.addEventListener('submit', async (e) => {
+    document.getElementById('profile-form')?.addEventListener('submit', async e => {
       e.preventDefault();
-      const fullName = document.getElementById('prof-name').value;
-      const phone = document.getElementById('prof-phone').value;
-      const timezone = document.getElementById('prof-tz').value;
-      const emergencyContactName = document.getElementById('prof-emg-name').value;
-      const emergencyContactPhone = document.getElementById('prof-emg-phone').value;
+      const btn = document.getElementById('btn-save-profile');
+      if (btn) btn.disabled = true;
 
       try {
-        window.app.showToast('Updating profile...', 'info');
         const res = await api.put('/auth/profile', {
-          fullName,
-          phone,
-          timezone,
-          emergencyContactName,
-          emergencyContactPhone,
+          fullName: document.getElementById('prof-name').value.trim(),
+          phone: document.getElementById('prof-phone').value.trim() || null,
+          timezone: document.getElementById('prof-tz').value,
+          emergencyContactName: document.getElementById('prof-emg-name').value.trim() || null,
+          emergencyContactPhone: document.getElementById('prof-emg-phone').value.trim() || null,
         });
         if (res.profile) {
           api.setSession(api.getToken(), res.profile);
+          window.app.initUserUI();
         }
-        window.app.showToast('Profile updated successfully!', 'success');
+        window.app.showToast('Profile saved.', 'success');
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
   },
 };
-

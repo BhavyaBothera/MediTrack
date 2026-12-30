@@ -1,53 +1,57 @@
 import { api } from '../api.js';
+import {
+  escapeHtml,
+  formatFoodTiming,
+  icon,
+  openPromptModal,
+  renderEmptyState,
+  renderErrorState,
+  todayLocalIso,
+} from '../utils.js';
 
 export const medicinesPage = {
   currentStatus: 'active',
   searchQuery: '',
+  prescriptionsCache: [],
 
   async render() {
     return `
       <div class="section-header">
         <div>
-          <h2 class="section-title"><span>💊</span> Medicine Management</h2>
-          <p style="font-size:13px; color:var(--text-muted); margin-top:2px;">
-            Configure prescribed medicines, dosage frequencies, daily intake times, and inventory thresholds.
-          </p>
+          <h2 class="section-title">${icon('pill', 19)} Medicine Management</h2>
+          <p class="section-subtitle">Configure prescribed medicines, intake schedules, prescription links, and stock thresholds.</p>
         </div>
-        <button id="btn-open-add-med" class="btn btn-primary">
-          + Add New Medicine
-        </button>
+        <button type="button" id="btn-open-add-med" class="btn btn-primary">${icon('plus', 15)} Add Medicine</button>
       </div>
 
-      <!-- Medical Disclaimer Banner -->
-      <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:var(--radius-md); padding:12px 18px; margin-bottom:20px; font-size:12px; color:#1e40af; display:flex; align-items:center; gap:10px;">
-        <span style="font-size:16px;">⚕️</span>
-        <div><strong>Medical Prescriber Notice:</strong> MediTrack is a tracking tool, not a prescribing system. All medicines and dosages must be manually configured according to a licensed physician's prescription. Do not alter doses without clinical guidance.</div>
+      <div class="notice-banner notice-info">
+        ${icon('info', 16)}
+        <div><strong>Clinical Note:</strong> Enter only dosage instructions prescribed by a licensed clinician. Discontinuing a medicine stops future doses while keeping all history intact.</div>
       </div>
 
-      <!-- Search & Filters -->
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:24px; flex-wrap:wrap;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:14px; margin-bottom:18px; flex-wrap:wrap;">
         <div class="filter-bar" style="margin-bottom:0;">
-          <button class="filter-pill active" data-status="active">Active Medicines</button>
-          <button class="filter-pill" data-status="discontinued">Discontinued</button>
-          <button class="filter-pill" data-status="all">All Medicines</button>
+          <button type="button" class="filter-pill active" data-status="active">Active</button>
+          <button type="button" class="filter-pill" data-status="discontinued">Discontinued</button>
+          <button type="button" class="filter-pill" data-status="all">All</button>
         </div>
 
-        <div style="max-width:300px; width:100%;">
-          <input type="text" id="med-search-input" class="form-control" placeholder="🔍 Search medicines..." />
+        <div class="search-input-wrap">
+          ${icon('search', 15)}
+          <input type="text" id="med-search-input" class="form-control" placeholder="Search medicines..." />
         </div>
       </div>
 
-      <!-- Medicines Grid -->
       <div class="medicines-grid" id="medicines-list-slot">
-        <div style="text-align:center; padding:40px; color:var(--text-muted);">Loading medicines...</div>
+        <div class="skeleton-dose-card skeleton-shimmer" style="height:200px;"></div>
+        <div class="skeleton-dose-card skeleton-shimmer" style="height:200px;"></div>
       </div>
 
-      <!-- Add/Edit Medicine Modal -->
       <div class="modal-backdrop" id="med-modal">
-        <div class="modal-content" style="max-width:640px;">
+        <div class="modal-content" style="max-width:650px;">
           <div class="modal-header">
-            <h3 id="med-modal-title">Add New Medicine</h3>
-            <button class="btn-icon" id="btn-close-med-modal">✕</button>
+            <h3 id="med-modal-title">Add Medicine</h3>
+            <button type="button" class="btn-icon" id="btn-close-med-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="med-form">
             <div class="modal-body">
@@ -55,18 +59,18 @@ export const medicinesPage = {
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Medicine Generic Name *</label>
-                  <input type="text" id="form-med-name" class="form-control" placeholder="e.g. Metformin HCl" required />
+                  <label class="form-label" for="form-med-name">Generic / Medicine Name *</label>
+                  <input type="text" id="form-med-name" class="form-control" placeholder="e.g. Metformin" required />
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Brand Name (Optional)</label>
-                  <input type="text" id="form-med-brand" class="form-control" placeholder="e.g. Glycomet SR 500" />
+                  <label class="form-label" for="form-med-brand">Brand Name (Optional)</label>
+                  <input type="text" id="form-med-brand" class="form-control" placeholder="Optional brand" />
                 </div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Type *</label>
+                  <label class="form-label" for="form-med-type">Form *</label>
                   <select id="form-med-type" class="form-select">
                     <option value="tablet">Tablet</option>
                     <option value="capsule">Capsule</option>
@@ -74,62 +78,94 @@ export const medicinesPage = {
                     <option value="injection">Injection</option>
                     <option value="drops">Drops</option>
                     <option value="inhaler">Inhaler</option>
+                    <option value="cream">Cream</option>
                     <option value="other">Other</option>
                   </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Prescribed Dosage *</label>
-                  <input type="text" id="form-med-dosage" class="form-control" placeholder="e.g. 500mg, 10ml" required />
+                  <label class="form-label" for="form-med-dosage">Prescribed Dosage *</label>
+                  <input type="text" id="form-med-dosage" class="form-control" placeholder="As printed on prescription" required />
                 </div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Food Timing *</label>
-                  <select id="form-med-food" class="form-select">
-                    <option value="after_food">After Food</option>
-                    <option value="before_food">Before Food</option>
-                    <option value="with_food">With Food</option>
-                    <option value="anytime">Anytime / No restriction</option>
+                  <label class="form-label" for="form-med-frequency">Frequency</label>
+                  <select id="form-med-frequency" class="form-select">
+                    <option value="once_daily">Once daily</option>
+                    <option value="twice_daily">Twice daily</option>
+                    <option value="thrice_daily">Three times daily</option>
+                    <option value="four_times_daily">Four times daily</option>
+                    <option value="custom">Custom</option>
+                    <option value="as_needed">As needed</option>
                   </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Units per Intake</label>
-                  <input type="number" id="form-med-units" class="form-control" value="1" min="0.5" step="0.5" required />
+                  <label class="form-label" for="form-med-food">Food Timing</label>
+                  <select id="form-med-food" class="form-select">
+                    <option value="after_food">After food</option>
+                    <option value="before_food">Before food</option>
+                    <option value="with_food">With food</option>
+                    <option value="anytime">Anytime</option>
+                  </select>
                 </div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Initial Stock Available</label>
-                  <input type="number" id="form-med-stock" class="form-control" value="30" min="0" />
+                  <label class="form-label" for="form-med-units">Units per Intake *</label>
+                  <input type="number" id="form-med-units" class="form-control" value="1" min="0.25" step="0.25" required />
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Low Stock Threshold</label>
-                  <input type="number" id="form-med-threshold" class="form-control" value="7" min="1" />
+                  <label class="form-label" for="form-med-grace">Grace Period (minutes)</label>
+                  <input type="number" id="form-med-grace" class="form-control" value="30" min="0" max="720" />
                 </div>
               </div>
 
-              <div class="form-group">
-                <label class="form-label">Daily Scheduled Intake Times (Comma separated, e.g. 08:00, 20:00) *</label>
-                <input type="text" id="form-med-times" class="form-control" placeholder="08:00, 20:00" value="08:00" required />
-                <small style="color:var(--text-muted); font-size:11px;">Specify in 24-hour format (HH:MM). Multiple doses can be configured.</small>
+              <div class="form-row" id="med-stock-fields-row">
+                <div class="form-group">
+                  <label class="form-label" for="form-med-stock">Initial Stock</label>
+                  <input type="number" id="form-med-stock" class="form-control" value="0" min="0" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="form-med-threshold">Low-Stock Threshold</label>
+                  <input type="number" id="form-med-threshold" class="form-control" value="10" min="0" />
+                </div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">Prescribing Doctor</label>
-                  <input type="text" id="form-med-doctor" class="form-control" placeholder="Dr. V. K. Gupta" />
+                  <label class="form-label" for="form-med-start">Start Date</label>
+                  <input type="date" id="form-med-start" class="form-control" value="${todayLocalIso()}" />
                 </div>
                 <div class="form-group">
-                  <label class="form-label">Grace Period (Minutes)</label>
-                  <input type="number" id="form-med-grace" class="form-control" value="30" min="5" max="180" />
+                  <label class="form-label" for="form-med-end">End Date (Optional)</label>
+                  <input type="date" id="form-med-end" class="form-control" />
                 </div>
               </div>
 
               <div class="form-group">
-                <label class="form-label">Additional Instructions</label>
-                <textarea id="form-med-instructions" class="form-control" rows="2" placeholder="Take with full glass of water. Do not crush."></textarea>
+                <label class="form-label" for="form-med-times">Daily Scheduled Times (24-hour HH:MM, comma separated)</label>
+                <input type="text" id="form-med-times" class="form-control" placeholder="08:00, 20:00" value="08:00" />
+                <span class="form-hint">Leave empty only for as-needed medications.</span>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label" for="form-med-doctor">Prescribing Doctor</label>
+                  <input type="text" id="form-med-doctor" class="form-control" placeholder="Optional" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="form-med-rx">Linked Prescription (Optional)</label>
+                  <select id="form-med-rx" class="form-select">
+                    <option value="">None</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label" for="form-med-instructions">Additional Instructions</label>
+                <textarea id="form-med-instructions" class="form-control" rows="2" placeholder="Copy directly from the prescription label"></textarea>
               </div>
             </div>
             <div class="modal-footer">
@@ -144,26 +180,23 @@ export const medicinesPage = {
 
   async init() {
     const modal = document.getElementById('med-modal');
-    const btnOpenAdd = document.getElementById('btn-open-add-med');
-    const btnClose = document.getElementById('btn-close-med-modal');
-    const btnCancel = document.getElementById('btn-cancel-med');
     const form = document.getElementById('med-form');
-    const searchInput = document.getElementById('med-search-input');
+    const closeModal = () => modal?.classList.remove('active');
 
-    btnOpenAdd?.addEventListener('click', () => {
-      document.getElementById('med-modal-title').textContent = 'Add New Medicine';
-      form.reset();
+    document.getElementById('btn-open-add-med')?.addEventListener('click', () => {
+      document.getElementById('med-modal-title').textContent = 'Add Medicine';
+      form?.reset();
       document.getElementById('form-med-id').value = '';
-      modal.classList.add('active');
+      document.getElementById('form-med-start').value = todayLocalIso();
+      document.getElementById('med-stock-fields-row').style.display = 'grid';
+      modal?.classList.add('active');
     });
 
-    const closeModal = () => modal.classList.remove('active');
-    btnClose?.addEventListener('click', closeModal);
-    btnCancel?.addEventListener('click', closeModal);
+    document.getElementById('btn-close-med-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-cancel-med')?.addEventListener('click', closeModal);
 
-    // Filter pills
     document.querySelectorAll('.filter-pill').forEach(pill => {
-      pill.addEventListener('click', (e) => {
+      pill.addEventListener('click', e => {
         document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
         e.currentTarget.classList.add('active');
         this.currentStatus = e.currentTarget.getAttribute('data-status');
@@ -171,24 +204,53 @@ export const medicinesPage = {
       });
     });
 
-    // Search input
-    searchInput?.addEventListener('input', (e) => {
-      this.searchQuery = e.target.value.trim();
-      this.loadMedicines();
+    let searchTimer;
+    document.getElementById('med-search-input')?.addEventListener('input', e => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        this.searchQuery = e.target.value.trim();
+        this.loadMedicines();
+      }, 220);
     });
 
-    // Form submit
-    form?.addEventListener('submit', async (e) => {
+    form?.addEventListener('submit', async e => {
       e.preventDefault();
       await this.saveMedicine();
     });
 
-    await this.loadMedicines();
+    await Promise.all([this.loadPrescriptionsDropdown(), this.loadMedicines()]);
+  },
+
+  async loadPrescriptionsDropdown() {
+    const sel = document.getElementById('form-med-rx');
+    const patientId = api.getActivePatientId();
+    if (!sel || !patientId) return;
+    try {
+      const res = await api.get('/prescriptions', { patientId });
+      const active = (res.prescriptions || []).filter(p => p.status !== 'revoked');
+      this.prescriptionsCache = active;
+      sel.innerHTML = `<option value="">None</option>${active.map(p =>
+        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.doctor_name ? `Dr. ${p.doctor_name}` : p.file_name || 'Prescription')} (${escapeHtml(p.prescription_date)})</option>`
+      ).join('')}`;
+    } catch {
+      // Non-blocking
+    }
   },
 
   async loadMedicines() {
     const slot = document.getElementById('medicines-list-slot');
     const patientId = api.getActivePatientId();
+    if (!slot) return;
+
+    if (!patientId) {
+      slot.innerHTML = renderEmptyState({
+        iconName: 'users',
+        title: 'No Patient Selected',
+        description: 'Select an authorized patient under Patients to manage medicines.',
+        actionsHtml: '<a href="#patients" class="btn btn-primary btn-sm">Open Patients</a>',
+      });
+      return;
+    }
 
     try {
       const res = await api.get('/medicines', {
@@ -196,84 +258,80 @@ export const medicinesPage = {
         status: this.currentStatus,
         search: this.searchQuery,
       });
-
       const medicines = res.medicines || [];
 
       if (medicines.length === 0) {
-        slot.innerHTML = `
-          <div style="grid-column:1/-1; background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-lg); padding:40px; text-align:center; color:var(--text-muted);">
-            No medicines found matching this criteria.
-          </div>
-        `;
+        slot.innerHTML = renderEmptyState({
+          iconName: 'pill',
+          title: 'No Medicines Found',
+          description: this.searchQuery
+            ? 'No medicines matched your search filter.'
+            : 'Add your first prescribed medicine to build a daily schedule.',
+          actionsHtml: '<button type="button" id="btn-empty-add-med" class="btn btn-primary btn-sm">Add Medicine</button>',
+        });
+        document.getElementById('btn-empty-add-med')?.addEventListener('click', () => {
+          document.getElementById('btn-open-add-med')?.click();
+        });
         return;
       }
 
-      let html = '';
-      medicines.forEach(m => {
+      slot.innerHTML = medicines.map(m => {
         const isDiscontinued = m.status === 'discontinued';
         const inv = Array.isArray(m.medicine_inventory) ? (m.medicine_inventory[0] || {}) : (m.medicine_inventory || {});
-        const schedules = m.medication_schedules || [];
-        const timesStr = schedules.map(s => s.scheduled_time.slice(0, 5)).join(', ') || 'No schedule';
-        const stock = inv.current_stock !== undefined ? inv.current_stock : '--';
+        const activeScheds = (m.medication_schedules || []).filter(s => s.is_active !== false);
+        const timesStr = activeScheds.map(s => s.scheduled_time.slice(0, 5)).join(', ') || 'No active schedule';
+        const stock = inv.current_stock !== undefined ? inv.current_stock : '—';
         const isLow = inv.current_stock !== undefined && Number(inv.current_stock) <= Number(inv.low_stock_threshold);
 
-        html += `
-          <div class="med-card" style="${isDiscontinued ? 'opacity:0.75;' : ''}">
+        return `
+          <div class="med-card" style="${isDiscontinued ? 'opacity:0.78;' : ''}">
             <div>
               <div class="med-card-header">
-                <div class="med-icon">${m.medicine_type === 'syrup' ? '🧴' : m.medicine_type === 'capsule' ? '💊' : '⚪'}</div>
-                <span class="status-badge status-${m.status}">${m.status}</span>
+                <div class="med-icon">${icon('pill', 18)}</div>
+                <span class="status-badge status-${escapeHtml(m.status)}">${escapeHtml(m.status)}</span>
               </div>
 
-              <div class="med-details" style="margin-top:14px;">
-                <h3>${m.name}</h3>
-                ${m.brand_name ? `<p style="font-weight:600; color:var(--primary-600);">${m.brand_name}</p>` : ''}
-                <p style="margin-top:4px;"><strong>Dosage:</strong> ${m.prescribed_dosage} (${m.food_timing.replace('_', ' ')})</p>
-                <p style="font-size:12px; color:var(--text-muted); margin-top:4px;">🕒 Daily Times: <strong>${timesStr}</strong></p>
-                ${m.prescribing_doctor_name ? `<p style="font-size:12px; color:var(--text-muted);">👨‍⚕️ Prescriber: ${m.prescribing_doctor_name}</p>` : ''}
-                ${isDiscontinued && m.discontinuation_reason ? `<p style="font-size:12px; color:#b91c1c; margin-top:4px;">Discontinued: "${m.discontinuation_reason}"</p>` : ''}
+              <div class="med-details" style="margin-top:12px;">
+                <h3><a href="#medicine/${escapeHtml(m.id)}">${escapeHtml(m.name)}</a></h3>
+                ${m.brand_name ? `<p style="font-weight:600; color:var(--primary-600); font-size:12.5px;">${escapeHtml(m.brand_name)}</p>` : ''}
+                <p style="margin-top:6px;">${escapeHtml(m.prescribed_dosage)} • ${escapeHtml(formatFoodTiming(m.food_timing))}</p>
+                <p style="font-size:12px; color:var(--text-muted); margin-top:4px;">${icon('clock', 13)} ${escapeHtml(timesStr)}</p>
+                ${m.prescribing_doctor_name ? `<p style="font-size:12px; color:var(--text-muted); margin-top:2px;">Prescriber: ${escapeHtml(m.prescribing_doctor_name)}</p>` : ''}
+                ${isDiscontinued && m.discontinuation_reason ? `<p style="font-size:12px; color:var(--status-missed-text); margin-top:6px;">Reason: ${escapeHtml(m.discontinuation_reason)}</p>` : ''}
               </div>
             </div>
 
             <div>
               <div class="med-stock-status">
-                <span>Stock: <strong>${stock}</strong> ${inv.unit_name || 'tablets'}</span>
-                ${isLow ? `<span class="stock-tag-low">⚠️ Low Stock</span>` : `<span class="stock-tag-good">OK</span>`}
+                <span>Stock: <strong>${escapeHtml(stock)}</strong> ${escapeHtml(inv.unit_name || 'units')}</span>
+                ${isLow ? '<span class="stock-tag-low">Low stock</span>' : '<span class="stock-tag-good">In stock</span>'}
               </div>
 
-              <div style="display:flex; gap:8px; margin-top:12px;">
+              <div style="display:flex; gap:6px; margin-top:12px; flex-wrap:wrap;">
+                <a href="#medicine/${escapeHtml(m.id)}" class="btn btn-secondary btn-sm" style="flex:1;">${icon('eye', 14)} Details</a>
                 ${!isDiscontinued ? `
-                  <button class="btn btn-outline btn-sm btn-edit-med" style="flex:1;" data-id="${m.id}">Edit</button>
-                  <button class="btn btn-danger btn-sm btn-discontinue-med" style="flex:1;" data-id="${m.id}">Discontinue</button>
-                ` : `
-                  <span style="font-size:12px; color:var(--text-muted); text-align:center; width:100%;">Discontinued on ${m.discontinued_at?.split('T')[0] || ''}</span>
-                `}
+                  <button type="button" class="btn btn-outline btn-sm btn-edit-med" data-id="${escapeHtml(m.id)}">${icon('edit', 14)} Edit</button>
+                  <button type="button" class="btn btn-danger btn-sm btn-discontinue-med" data-id="${escapeHtml(m.id)}">Stop</button>
+                ` : ''}
               </div>
             </div>
           </div>
         `;
+      }).join('');
+
+      slot.querySelectorAll('.btn-edit-med').forEach(btn => {
+        btn.addEventListener('click', e => this.openEditModal(e.currentTarget.getAttribute('data-id')));
       });
-
-      slot.innerHTML = html;
-
-      // Bind Edit
-      document.querySelectorAll('.btn-edit-med').forEach(btn => {
-        btn.addEventListener('click', async (e) => {
-          const id = e.currentTarget.getAttribute('data-id');
-          await this.openEditModal(id);
-        });
+      slot.querySelectorAll('.btn-discontinue-med').forEach(btn => {
+        btn.addEventListener('click', e => this.promptDiscontinue(e.currentTarget.getAttribute('data-id')));
       });
-
-      // Bind Discontinue
-      document.querySelectorAll('.btn-discontinue-med').forEach(btn => {
-        btn.addEventListener('click', (e) => {
-          const id = e.currentTarget.getAttribute('data-id');
-          this.promptDiscontinue(id);
-        });
-      });
-
     } catch (err) {
-      slot.innerHTML = `<div style="color:#ef4444; padding:20px;">Failed to load medicines: ${err.message}</div>`;
+      slot.innerHTML = renderErrorState({
+        title: 'Unable to load medicines',
+        message: err.message,
+        retryId: 'btn-retry-meds',
+      });
+      document.getElementById('btn-retry-meds')?.addEventListener('click', () => this.loadMedicines());
     }
   },
 
@@ -281,22 +339,28 @@ export const medicinesPage = {
     try {
       const res = await api.get(`/medicines/${id}`);
       const m = res.medicine;
-      const schedules = m.medication_schedules || [];
-      const timesStr = schedules.map(s => s.scheduled_time.slice(0, 5)).join(', ');
+      const activeSchedules = (m.medication_schedules || []).filter(s => s.is_active !== false);
+      const timesStr = activeSchedules.map(s => s.scheduled_time.slice(0, 5)).join(', ');
 
       document.getElementById('med-modal-title').textContent = 'Edit Medicine';
       document.getElementById('form-med-id').value = m.id;
-      document.getElementById('form-med-name').value = m.name;
+      document.getElementById('form-med-name').value = m.name || '';
       document.getElementById('form-med-brand').value = m.brand_name || '';
-      document.getElementById('form-med-type').value = m.medicine_type;
-      document.getElementById('form-med-dosage').value = m.prescribed_dosage;
-      document.getElementById('form-med-food').value = m.food_timing;
-      document.getElementById('form-med-units').value = m.units_per_intake;
+      document.getElementById('form-med-type').value = m.medicine_type || 'tablet';
+      document.getElementById('form-med-dosage').value = m.prescribed_dosage || '';
+      document.getElementById('form-med-frequency').value = m.frequency || 'once_daily';
+      document.getElementById('form-med-food').value = m.food_timing || 'after_food';
+      document.getElementById('form-med-units').value = m.units_per_intake || 1;
+      document.getElementById('form-med-grace').value = activeSchedules[0]?.grace_period_minutes ?? 30;
+      document.getElementById('form-med-start').value = m.start_date || todayLocalIso();
+      document.getElementById('form-med-end').value = m.end_date || '';
       document.getElementById('form-med-times').value = timesStr;
       document.getElementById('form-med-doctor').value = m.prescribing_doctor_name || '';
+      document.getElementById('form-med-rx').value = m.prescription_id || '';
       document.getElementById('form-med-instructions').value = m.additional_instructions || '';
+      document.getElementById('med-stock-fields-row').style.display = 'none';
 
-      document.getElementById('med-modal').classList.add('active');
+      document.getElementById('med-modal')?.classList.add('active');
     } catch (err) {
       window.app.showToast(err.message, 'error');
     }
@@ -304,66 +368,70 @@ export const medicinesPage = {
 
   async saveMedicine() {
     const id = document.getElementById('form-med-id').value;
-    const name = document.getElementById('form-med-name').value;
-    const brand_name = document.getElementById('form-med-brand').value;
-    const medicine_type = document.getElementById('form-med-type').value;
-    const prescribed_dosage = document.getElementById('form-med-dosage').value;
-    const food_timing = document.getElementById('form-med-food').value;
-    const units_per_intake = Number(document.getElementById('form-med-units').value);
-    const timesRaw = document.getElementById('form-med-times').value;
-    const prescribing_doctor_name = document.getElementById('form-med-doctor').value;
-    const additional_instructions = document.getElementById('form-med-instructions').value;
-    const initial_stock = Number(document.getElementById('form-med-stock').value || 0);
-    const low_stock_threshold = Number(document.getElementById('form-med-threshold').value || 7);
-    const grace_period_minutes = Number(document.getElementById('form-med-grace').value || 30);
-
-    const times = timesRaw.split(',').map(t => t.trim()).filter(Boolean);
+    const units = Number(document.getElementById('form-med-units').value);
+    const grace = Number(document.getElementById('form-med-grace').value || 30);
+    const timesRaw = document.getElementById('form-med-times').value.trim();
+    const times = timesRaw ? timesRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
     const schedules = times.map(t => ({
       scheduled_time: t.length === 5 ? `${t}:00` : t,
-      dose_quantity: units_per_intake,
-      grace_period_minutes,
+      dose_quantity: units,
+      grace_period_minutes: grace,
     }));
 
     const payload = {
-      name,
-      brand_name,
-      medicine_type,
-      prescribed_dosage,
-      food_timing,
-      units_per_intake,
-      prescribing_doctor_name,
-      additional_instructions,
-      initial_stock,
-      low_stock_threshold,
+      name: document.getElementById('form-med-name').value.trim(),
+      brand_name: document.getElementById('form-med-brand').value.trim() || null,
+      medicine_type: document.getElementById('form-med-type').value,
+      prescribed_dosage: document.getElementById('form-med-dosage').value.trim(),
+      frequency: document.getElementById('form-med-frequency').value,
+      food_timing: document.getElementById('form-med-food').value,
+      units_per_intake: units,
+      start_date: document.getElementById('form-med-start').value || undefined,
+      end_date: document.getElementById('form-med-end').value || null,
+      prescribing_doctor_name: document.getElementById('form-med-doctor').value.trim() || null,
+      prescription_id: document.getElementById('form-med-rx').value || null,
+      additional_instructions: document.getElementById('form-med-instructions').value.trim() || null,
       schedules,
     };
 
+    if (!id) {
+      payload.patientId = api.getActivePatientId();
+      payload.initial_stock = Number(document.getElementById('form-med-stock').value || 0);
+      payload.low_stock_threshold = Number(document.getElementById('form-med-threshold').value || 10);
+    }
+
     try {
-      window.app.showToast('Saving medicine...', 'info');
       if (id) {
         await api.put(`/medicines/${id}`, payload);
-        window.app.showToast('Medicine updated successfully!', 'success');
+        window.app.showToast('Medicine updated.', 'success');
       } else {
         await api.post('/medicines', payload);
-        window.app.showToast('New medicine added with daily schedules!', 'success');
+        window.app.showToast('Medicine added and schedule synced.', 'success');
       }
-      document.getElementById('med-modal').classList.remove('active');
+      document.getElementById('med-modal')?.classList.remove('active');
       await this.loadMedicines();
     } catch (err) {
       window.app.showToast(err.message, 'error');
     }
   },
 
-  promptDiscontinue(id) {
-    const reason = prompt('Please enter doctor or clinical reason for discontinuing this medicine:');
-    if (!reason) return;
+  async promptDiscontinue(id) {
+    const resPrompt = await openPromptModal({
+      title: 'Discontinue Medicine',
+      message: 'Future scheduled doses will stop immediately. All historical records will be preserved.',
+      label: 'Clinical reason',
+      placeholder: 'e.g. Course completed or switched by doctor',
+      confirmLabel: 'Discontinue Medicine',
+      danger: true,
+    });
+    if (!resPrompt) return;
 
-    api.post(`/medicines/${id}/discontinue`, { reason })
-      .then(() => {
-        window.app.showToast('Medicine marked as discontinued. Future doses stopped.', 'success');
-        this.loadMedicines();
-      })
-      .catch(err => window.app.showToast(err.message, 'error'));
+    try {
+      await api.post(`/medicines/${id}/discontinue`, { reason: resPrompt.value });
+      window.app.showToast('Medicine discontinued safely.', 'success');
+      await this.loadMedicines();
+    } catch (err) {
+      window.app.showToast(err.message, 'error');
+    }
   },
 };
-

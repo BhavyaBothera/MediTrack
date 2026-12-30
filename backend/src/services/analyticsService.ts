@@ -6,8 +6,9 @@ export interface AdherenceMetrics {
   totalOverdue: number;
   totalMissed: number;
   totalSkipped: number;
-  adherencePercentage: number;
-  averageConfirmationDelayMinutes: number;
+  adherencePercentage: number | null;
+  hasScheduledData: boolean;
+  averageConfirmationDelayMinutes: number | null;
   dailyTrends: Array<{ date: string; scheduled: number; taken: number; percentage: number }>;
   medicineBreakdown: Array<{
     medicineId: string;
@@ -52,8 +53,9 @@ export class AnalyticsService {
         totalOverdue: 0,
         totalMissed: 0,
         totalSkipped: 0,
-        adherencePercentage: 100,
-        averageConfirmationDelayMinutes: 0,
+        adherencePercentage: null,
+        hasScheduledData: false,
+        averageConfirmationDelayMinutes: null,
         dailyTrends: [],
         medicineBreakdown: [],
       };
@@ -101,8 +103,9 @@ export class AnalyticsService {
       if (d.status === 'taken') medMap[d.medicine_id].taken++;
     }
 
-    const adherencePercentage = totalScheduled > 0 ? Math.round((totalTaken / totalScheduled) * 100) : 100;
-    const averageConfirmationDelayMinutes = delayCount > 0 ? Math.round(totalDelayMinutes / delayCount) : 0;
+    const hasScheduledData = totalScheduled > 0;
+    const adherencePercentage = hasScheduledData ? Math.round((totalTaken / totalScheduled) * 100) : null;
+    const averageConfirmationDelayMinutes = delayCount > 0 ? Math.round(totalDelayMinutes / delayCount) : null;
 
     // Format daily trends
     const dailyTrends = Object.keys(dailyMap).sort().map(date => {
@@ -111,7 +114,7 @@ export class AnalyticsService {
         date,
         scheduled: item.scheduled,
         taken: item.taken,
-        percentage: item.scheduled > 0 ? Math.round((item.taken / item.scheduled) * 100) : 100,
+        percentage: item.scheduled > 0 ? Math.round((item.taken / item.scheduled) * 100) : 0,
       };
     });
 
@@ -123,7 +126,7 @@ export class AnalyticsService {
         medicineName: item.name,
         scheduled: item.scheduled,
         taken: item.taken,
-        percentage: item.scheduled > 0 ? Math.round((item.taken / item.scheduled) * 100) : 100,
+        percentage: item.scheduled > 0 ? Math.round((item.taken / item.scheduled) * 100) : 0,
       };
     });
 
@@ -134,6 +137,7 @@ export class AnalyticsService {
       totalMissed,
       totalSkipped,
       adherencePercentage,
+      hasScheduledData,
       averageConfirmationDelayMinutes,
       dailyTrends,
       medicineBreakdown,
@@ -153,7 +157,7 @@ export class AnalyticsService {
     simulatedDeliveries: number;
     failedDeliveries: number;
     pendingDeliveries: number;
-    liveDeliveryRate: number;
+    liveDeliveryRate: number | null;
   }> {
     let query = supabaseAdmin
       .from('notification_delivery_logs')
@@ -197,7 +201,7 @@ export class AnalyticsService {
     const totalDeliveries = logs.length;
     const totalDeliberations = totalDeliveries;
     const realAttempts = liveDeliveries + failedDeliveries;
-    const liveDeliveryRate = realAttempts > 0 ? Math.round((liveDeliveries / realAttempts) * 100) : 100;
+    const liveDeliveryRate = realAttempts > 0 ? Math.round((liveDeliveries / realAttempts) * 100) : null;
 
     return {
       totalDeliveries,

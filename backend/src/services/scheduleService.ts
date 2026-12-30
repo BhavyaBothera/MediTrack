@@ -81,7 +81,7 @@ export class ScheduleService {
 
       // Compute exact UTC timestamp according to patient's local timezone
       const scheduledTimestamp = localToUtc(today, schedule.scheduled_time, timeZone);
-      const gracePeriodMinutes = schedule.grace_period_minutes || 30;
+      const gracePeriodMinutes = schedule.grace_period_minutes ?? 30;
       const gracePeriodExpiresAt = new Date(scheduledTimestamp.getTime() + gracePeriodMinutes * 60 * 1000);
 
       // Insert scheduled_dose with ignoreDuplicates (idempotent)
@@ -120,7 +120,6 @@ export class ScheduleService {
    * Generates doses for ALL active patients for today (used by background cron).
    */
   async generateDailyDosesForAllPatients(): Promise<void> {
-    const today = new Date().toISOString().split('T')[0];
     const { data: patients, error } = await this.client
       .from('profiles')
       .select('id')
@@ -130,7 +129,10 @@ export class ScheduleService {
     if (error || !patients) return;
 
     for (const p of patients) {
-      await this.generateDailyDoses(p.id, today);
+      // Omit targetDateStr so each patient resolves "today" in their own configured timezone
+      await this.generateDailyDoses(p.id).catch(err => {
+        console.warn(`[ScheduleService] Failed generating doses for patient ${p.id}:`, err?.message || err);
+      });
     }
   }
 }

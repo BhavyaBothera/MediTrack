@@ -7,6 +7,7 @@ import caretakerRoutes from './caretakerRoutes';
 import prescriptionRoutes from './prescriptionRoutes';
 import analyticsRoutes from './analyticsRoutes';
 import notificationRoutes from './notificationRoutes';
+import adminRoutes from './adminRoutes';
 
 const router = Router();
 
@@ -18,6 +19,7 @@ router.use('/caretakers', caretakerRoutes);
 router.use('/prescriptions', prescriptionRoutes);
 router.use('/analytics', analyticsRoutes);
 router.use('/notifications', notificationRoutes);
+router.use('/admin', adminRoutes);
 
 export default router;
 

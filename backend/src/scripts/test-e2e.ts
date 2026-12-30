@@ -230,7 +230,7 @@ async function runE2ETestSuite() {
       notes: 'Rx: Fictional Antibiotic X 250mg twice daily',
     });
 
-    const secureUrl = await prescriptionService.getSecureViewUrl(pres.file_url || '');
+    const secureUrl = await prescriptionService.getSecureViewUrl(pres.file_url || '', patientId);
     console.log(`✓ PASS [TEST 9]: Prescription metadata stored. Signed view URL generated.`);
 
   } finally {

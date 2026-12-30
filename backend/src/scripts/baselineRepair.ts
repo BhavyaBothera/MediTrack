@@ -86,6 +86,12 @@ export interface HistoricalBaselineSpec {
  * the historical 001 definition, otherwise a hardened database looks modified.
  * 001-006 stay byte-for-byte immutable; this file is pinned by its own checksum.
  */
+export const OVERDUE_RLS_HARDENING_MIGRATION = {
+  version: '006',
+  file: '006_enable_overdue_dispatches_rls.sql',
+  expectedSha256: 'f1c0c466ae57d5fb4ae33b9d9d336ad346b07018888db0e7e4d93d4cfe9277cb',
+} as const;
+
 export const SECURITY_DEFINER_HARDENING_MIGRATION = {
   version: '007',
   file: '007_security_definer_hardening.sql',
@@ -310,31 +316,54 @@ export function validateLocalBaselineMigrations(
     contentsByVersion.set(spec.version, content);
   }
 
-  // The live is_caretaker_for_patient definition comes from migration 007 when
-  // it is present (SECURITY DEFINER hardening). Fall back to 001 only when the
-  // hardening file does not exist, so a missing file is never silently ignored.
+  // H-03: Both forward hardening migrations (006 default-deny RLS and 007
+  // SECURITY DEFINER hardening) are REQUIRED prerequisites. Never fall back
+  // silently to migration 001's unhardened is_caretaker_for_patient definition.
+  const rlsHardeningPath = path.join(migrationsDir, OVERDUE_RLS_HARDENING_MIGRATION.file);
+  if (!fs.existsSync(rlsHardeningPath)) {
+    throw new Error(
+      `[BASELINE LOCAL INVALID] Required security prerequisite migration missing: ${OVERDUE_RLS_HARDENING_MIGRATION.file}`
+    );
+  }
+  const rlsHardeningSql = fs.readFileSync(rlsHardeningPath, 'utf-8');
+  assertNonDestructiveSql(rlsHardeningSql, OVERDUE_RLS_HARDENING_MIGRATION.file);
+  const rlsHardeningSha = crypto
+    .createHash('sha256')
+    .update(rlsHardeningSql, 'utf-8')
+    .digest('hex')
+    .toLowerCase();
+  if (rlsHardeningSha !== OVERDUE_RLS_HARDENING_MIGRATION.expectedSha256) {
+    throw new Error(
+      `[BASELINE CHECKSUM MISMATCH] Local migration ${OVERDUE_RLS_HARDENING_MIGRATION.file} SHA-256 (${rlsHardeningSha}) ` +
+        `does not match the pinned RLS hardening checksum (${OVERDUE_RLS_HARDENING_MIGRATION.expectedSha256}).`
+    );
+  }
+
   const hardeningPath = path.join(migrationsDir, SECURITY_DEFINER_HARDENING_MIGRATION.file);
-  let hardeningSql = '';
-  if (fs.existsSync(hardeningPath)) {
-    hardeningSql = fs.readFileSync(hardeningPath, 'utf-8');
-    assertNonDestructiveSql(hardeningSql, SECURITY_DEFINER_HARDENING_MIGRATION.file);
-    const hardeningSha = crypto
-      .createHash('sha256')
-      .update(hardeningSql, 'utf-8')
-      .digest('hex')
-      .toLowerCase();
-    if (hardeningSha !== SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256) {
-      throw new Error(
-        `[BASELINE CHECKSUM MISMATCH] Local migration ${SECURITY_DEFINER_HARDENING_MIGRATION.file} SHA-256 (${hardeningSha}) ` +
-          `does not match the pinned SECURITY DEFINER hardening checksum (${SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256}).`
-      );
-    }
+  if (!fs.existsSync(hardeningPath)) {
+    throw new Error(
+      `[BASELINE LOCAL INVALID] Required security prerequisite migration missing: ${SECURITY_DEFINER_HARDENING_MIGRATION.file} ` +
+        '(fallback to unhardened migration 001 is prohibited).'
+    );
+  }
+  const hardeningSql = fs.readFileSync(hardeningPath, 'utf-8');
+  assertNonDestructiveSql(hardeningSql, SECURITY_DEFINER_HARDENING_MIGRATION.file);
+  const hardeningSha = crypto
+    .createHash('sha256')
+    .update(hardeningSql, 'utf-8')
+    .digest('hex')
+    .toLowerCase();
+  if (hardeningSha !== SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256) {
+    throw new Error(
+      `[BASELINE CHECKSUM MISMATCH] Local migration ${SECURITY_DEFINER_HARDENING_MIGRATION.file} SHA-256 (${hardeningSha}) ` +
+        `does not match the pinned SECURITY DEFINER hardening checksum (${SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256}).`
+    );
   }
 
   const expectedFunctionBodies = new Map<string, string>();
   const fnSources: Array<[string, string]> = [
     ['update_updated_at_column', contentsByVersion.get('001') || ''],
-    ['is_caretaker_for_patient', hardeningSql || contentsByVersion.get('001') || ''],
+    ['is_caretaker_for_patient', hardeningSql],
     ['fenced_update_overdue_dispatch', contentsByVersion.get('004') || ''],
     ['create_or_get_idempotent_notification', contentsByVersion.get('005') || ''],
     ['claim_or_create_in_app_delivery', contentsByVersion.get('005') || ''],
@@ -989,10 +1018,31 @@ export async function verifyBaselineRepairInvariantsPg(
         failures.push(`Grant mismatch on public.${fnName}: ${reason}`);
         continue;
       }
-    } else if (fnName === 'is_caretaker_for_patient' && row.security_definer !== true) {
-      functionChecks.push({ name: fnName, passed: false, reason: 'Expected SECURITY DEFINER for is_caretaker_for_patient' });
-      failures.push('Security mismatch on public.is_caretaker_for_patient');
-      continue;
+    } else if (fnName === 'is_caretaker_for_patient') {
+      const hasPinnedSearchPath =
+        Array.isArray(row.proconfig) &&
+        row.proconfig.some((cfg: string) => cfg.replace(/\s+/g, '') === 'search_path=public,pg_temp');
+
+      if (row.security_definer !== true || !hasPinnedSearchPath) {
+        const reason =
+          `Expected SECURITY DEFINER + search_path=public, pg_temp (got secdef=${row.security_definer}, proconfig=${JSON.stringify(row.proconfig)})`;
+        functionChecks.push({ name: fnName, passed: false, reason });
+        failures.push(`Security property mismatch on public.is_caretaker_for_patient: ${reason}`);
+        continue;
+      }
+
+      if (
+        row.public_execute !== false ||
+        row.anon_execute !== true ||
+        row.authenticated_execute !== true
+      ) {
+        const reason =
+          `Expected PUBLIC revoked and anon/authenticated EXECUTE retained for RLS evaluation ` +
+          `(got public=${row.public_execute}, anon=${row.anon_execute}, authenticated=${row.authenticated_execute})`;
+        functionChecks.push({ name: fnName, passed: false, reason });
+        failures.push(`Grant mismatch on public.is_caretaker_for_patient: ${reason}`);
+        continue;
+      }
     }
 
     functionChecks.push({ name: fnName, passed: true });

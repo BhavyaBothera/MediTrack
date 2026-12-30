@@ -2,18 +2,19 @@ import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from './auth';
 import { supabaseAdmin } from '../config/supabase';
 import { UserRole } from '../types';
+import { isValidUuid } from '../utils/validation';
 
 export function requireRole(allowedRoles: UserRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    if (!req.user) {
-      res.status(401).json({ success: false, error: 'Unauthorized: Authentication required' });
+    if (!req.user || !req.user.isActive) {
+      res.status(401).json({ success: false, error: 'Unauthorized: Active authentication required' });
       return;
     }
 
-    if (!allowedRoles.includes(req.user.role as UserRole)) {
+    if (!allowedRoles.includes(req.user.role)) {
       res.status(403).json({
         success: false,
-        error: `Forbidden: Requires one of [${allowedRoles.join(', ')}] role`,
+        error: 'Forbidden: Insufficient role permissions',
       });
       return;
     }
@@ -22,28 +23,33 @@ export function requireRole(allowedRoles: UserRole[]) {
   };
 }
 
+export type CaretakerWritePermission = 'can_edit_medicines' | 'can_confirm_doses';
+
 /**
- * Checks whether the current user is either:
+ * Checks whether the current active user is either:
  * 1. The patient themselves (targetPatientId === req.user.id)
- * 2. An accepted caretaker for targetPatientId with required permission
- * 3. An admin
+ * 2. An explicitly accepted caretaker for an ACTIVE patient with the required permission
+ *    (and not permission_level = 'read_only' for write permissions)
+ *
+ * Admins do NOT receive a silent universal bypass to patient medical records (C-01).
+ * Administrative account management is handled separately under /api/admin.
  */
 export async function authorizePatientAccess(
   req: AuthenticatedRequest,
   res: Response,
-  next: NextFunction,
+  _next: NextFunction,
   targetPatientId: string,
-  requiredPermission?: 'can_edit_medicines' | 'can_confirm_doses'
+  requiredPermission?: CaretakerWritePermission
 ): Promise<boolean> {
   const user = req.user;
-  if (!user) {
+  if (!user || !user.isActive) {
     res.status(401).json({ success: false, error: 'Unauthorized' });
     return false;
   }
 
-  // Admins have universal access
-  if (user.role === 'admin') {
-    return true;
+  if (!isValidUuid(targetPatientId)) {
+    res.status(400).json({ success: false, error: 'Invalid patient ID format' });
+    return false;
   }
 
   // Patient accessing own data
@@ -51,7 +57,22 @@ export async function authorizePatientAccess(
     return true;
   }
 
-  // Check caretaker authorization
+  // Ensure the target patient profile exists and is active
+  const { data: patientProfile, error: patientErr } = await supabaseAdmin
+    .from('profiles')
+    .select('id, is_active')
+    .eq('id', targetPatientId)
+    .maybeSingle();
+
+  if (patientErr || !patientProfile || patientProfile.is_active !== true) {
+    res.status(403).json({
+      success: false,
+      error: 'Forbidden: You do not have authorized access to this patient',
+    });
+    return false;
+  }
+
+  // Check explicitly accepted caretaker relationship + permissions
   const { data: relationship, error } = await supabaseAdmin
     .from('patient_caretaker_relationships')
     .select(`
@@ -62,7 +83,7 @@ export async function authorizePatientAccess(
     .eq('patient_id', targetPatientId)
     .eq('caretaker_id', user.id)
     .eq('status', 'accepted')
-    .single();
+    .maybeSingle();
 
   if (error || !relationship) {
     res.status(403).json({
@@ -75,7 +96,7 @@ export async function authorizePatientAccess(
   if (requiredPermission) {
     const rawPerms = (relationship as any).caretaker_permissions;
     const perms = Array.isArray(rawPerms) ? rawPerms[0] : rawPerms;
-    if (!perms || !perms[requiredPermission]) {
+    if (!perms || perms.permission_level === 'read_only' || perms[requiredPermission] !== true) {
       res.status(403).json({
         success: false,
         error: `Forbidden: Caretaker lacks required permission: ${requiredPermission}`,

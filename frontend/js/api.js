@@ -67,13 +67,16 @@ class ApiClient {
 
       // Check if binary download (e.g. PDF or CSV)
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('text/csv') || contentType.includes('application/pdf')) {
+      if (res.ok && (contentType.includes('text/csv') || contentType.includes('application/pdf'))) {
         return res.blob();
       }
 
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok || json.success === false) {
-        throw new Error(json.error || 'Request failed');
+        const detailMsg = Array.isArray(json.details) && json.details.length > 0
+          ? ` (${json.details.map(d => d.message).join('; ')})`
+          : '';
+        throw new Error((json.error || 'Request failed') + detailMsg);
       }
 
       return json;
@@ -84,7 +87,11 @@ class ApiClient {
   }
 
   get(endpoint, params = {}) {
-    const query = new URLSearchParams(params).toString();
+    const clean = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') clean[k] = v;
+    }
+    const query = new URLSearchParams(clean).toString();
     const url = query ? `${endpoint}?${query}` : endpoint;
     return this.request(url, { method: 'GET' });
   }
@@ -100,6 +107,19 @@ class ApiClient {
     return this.request(endpoint, {
       method: 'PUT',
       body: JSON.stringify(body),
+    });
+  }
+
+  patch(endpoint, body = {}) {
+    return this.request(endpoint, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  delete(endpoint) {
+    return this.request(endpoint, {
+      method: 'DELETE',
     });
   }
 

@@ -7,6 +7,7 @@ import {
   UntrustedSyntheticControlError,
 } from '../notifications/syntheticTestBoundary';
 import { computeExternalDeliveryStatus } from '../notifications/aggregateStatus';
+import { isValidUuid, notificationPreferencesSchema, parsePagination } from '../utils/validation';
 
 const ALLOWED_TRIGGER_TYPES = new Set<PublicNotifyUserParams['type']>([
   'initial_reminder',
@@ -29,15 +30,19 @@ export class NotificationController {
 
   async getNotifications(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { data, error } = await this.client
+      const { page, limit, offset } = parsePagination(req.query as Record<string, any>, { limit: 50, maxLimit: 100 });
+      const { data, error, count } = await this.client
         .from('notifications')
-        .select(`
+        .select(
+          `
           *,
           delivery_logs:notification_delivery_logs (*)
-        `)
+        `,
+          { count: 'exact' }
+        )
         .eq('recipient_id', req.user!.id)
         .order('created_at', { ascending: false })
-        .limit(50);
+        .range(offset, offset + limit - 1);
 
       if (error) throw error;
 
@@ -64,7 +69,11 @@ export class NotificationController {
         };
       });
 
-      res.json({ success: true, notifications });
+      res.json({
+        success: true,
+        notifications,
+        pagination: { page, limit, total: count ?? notifications.length },
+      });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -73,7 +82,11 @@ export class NotificationController {
   async markAsRead(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const { error } = await this.client
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: 'Invalid notification ID format' });
+        return;
+      }
+      const { data, error } = await this.client
         .from('notifications')
         .update({
           status: 'read',
@@ -81,9 +94,15 @@ export class NotificationController {
           read_at: new Date().toISOString(),
         })
         .eq('id', id)
-        .eq('recipient_id', req.user!.id);
+        .eq('recipient_id', req.user!.id)
+        .select('id')
+        .maybeSingle();
 
       if (error) throw error;
+      if (!data) {
+        res.status(404).json({ success: false, error: 'Notification not found' });
+        return;
+      }
       res.json({ success: true, message: 'Notification marked as read' });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -119,22 +138,33 @@ export class NotificationController {
     try {
       assertNoSyntheticControlFields(req.body, 'preferences update body', { forbidMetadataObject: true });
 
-      const { in_app_enabled, email_enabled, whatsapp_enabled, sms_enabled, push_enabled, quiet_hours_start, quiet_hours_end, push_subscription } = req.body;
+      const parsed = notificationPreferencesSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: parsed.error.errors.map(e => ({ field: e.path.join('.'), message: e.message })),
+        });
+        return;
+      }
+
+      const p = parsed.data;
+      const payload: Record<string, unknown> = {
+        user_id: req.user!.id,
+        updated_at: new Date().toISOString(),
+      };
+      if (p.in_app_enabled !== undefined) payload.in_app_enabled = p.in_app_enabled;
+      if (p.email_enabled !== undefined) payload.email_enabled = p.email_enabled;
+      if (p.whatsapp_enabled !== undefined) payload.whatsapp_enabled = p.whatsapp_enabled;
+      if (p.sms_enabled !== undefined) payload.sms_enabled = p.sms_enabled;
+      if (p.push_enabled !== undefined) payload.push_enabled = p.push_enabled;
+      if (p.quiet_hours_start !== undefined) payload.quiet_hours_start = p.quiet_hours_start;
+      if (p.quiet_hours_end !== undefined) payload.quiet_hours_end = p.quiet_hours_end;
+      if (p.push_subscription !== undefined) payload.push_subscription = p.push_subscription;
 
       const { data, error } = await this.client
         .from('notification_preferences')
-        .upsert({
-          user_id: req.user!.id,
-          in_app_enabled,
-          email_enabled,
-          whatsapp_enabled,
-          sms_enabled,
-          push_enabled,
-          quiet_hours_start: quiet_hours_start || null,
-          quiet_hours_end: quiet_hours_end || null,
-          push_subscription: push_subscription || null,
-          updated_at: new Date().toISOString(),
-        })
+        .upsert(payload, { onConflict: 'user_id' })
         .select('*')
         .single();
 

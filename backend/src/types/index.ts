@@ -35,6 +35,7 @@ export interface Medicine {
   end_date?: string;
   prescribing_doctor_name?: string;
   prescription_reference?: string;
+  prescription_id?: string;
   additional_instructions?: string;
   status: MedicineStatus;
   discontinued_at?: string;
@@ -181,7 +182,9 @@ export interface Prescription {
   notes?: string;
   ocr_extracted_text?: string;
   ocr_data?: any;
-  status: 'active' | 'archived';
+  status: 'active' | 'archived' | 'revoked';
+  revoked_at?: string;
+  revoked_reason?: string;
   created_at: string;
   updated_at: string;
 }
