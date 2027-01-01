@@ -8,15 +8,21 @@ import {
 } from '../utils/environmentGuard';
 import { loadBackendEnv } from '../config/loadEnv';
 import {
+  DatabaseTargetOptions,
   MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY1,
   MEDITRACK_MIGRATION_ADVISORY_LOCK_KEY2,
+  ValidatedDatabaseConfig,
   assertSessionAffinityConnection,
+  createPostgresClient,
   parseConnectionString,
   resolveDatabaseConfig,
-  createPostgresClient,
-  DatabaseTargetOptions,
-  ValidatedDatabaseConfig,
 } from '../config/database';
+import {
+  EXPECTED_FORWARD_COLUMNS_009,
+  EXPECTED_FORWARD_DEFAULT_DENY_TABLES,
+  EXPECTED_FORWARD_SECURITY_HELPERS,
+  EXPECTED_FORWARD_SERVICE_ROLE_RPCS,
+} from './baselineSchemaManifest';
 
 // Canonical backend/.env loading (cwd-independent, shared by every direct-Postgres entry point).
 loadBackendEnv();
@@ -1175,8 +1181,12 @@ export async function run(): Promise<void> {
       console.log('7. Run backend/migrations/005_notification_creation_idempotency.sql');
       console.log('8. Run backend/migrations/006_enable_overdue_dispatches_rls.sql');
       console.log('9. Run backend/migrations/007_security_definer_hardening.sql');
-      console.log('Run the files in this exact numeric order. Do not skip migration 007: it hardens');
-      console.log('public.is_caretaker_for_patient, which the RLS policies call.');
+      console.log('10. Run backend/migrations/008_profile_privilege_and_caretaker_rls.sql');
+      console.log('11. Run backend/migrations/009_schema_integrity_and_workflows.sql');
+      console.log('12. Run backend/migrations/010_transactional_workflows_and_hardening.sql');
+      console.log('13. Run backend/migrations/011_caretaker_rpcs_and_hardening.sql');
+      console.log('Run the files in this exact numeric order. Do not skip 007 or 008-011: they enforce');
+      console.log('SECURITY DEFINER hardening, profile privilege boundaries, active-account RLS, and atomic RPCs.');
       console.log('======================================================\n');
       throw new Error(`[CONFIGURATION ERROR] Migration aborted: ${err.message}`);
     }
@@ -1247,6 +1257,7 @@ export interface RemoteMigrationAuditReport {
   blockingErrors: MigrationLedgerIssue[];
   warnings: MigrationLedgerIssue[];
   ddlChecks: Array<{ name: string; present: boolean; details: string }>;
+  forwardSecurityChecks: Array<{ name: string; passed: boolean; details: string }>;
   duplicatePreflight: Migration005PreflightReport;
 }
 
@@ -1437,6 +1448,105 @@ export async function auditRemoteMigrationsPg(
 
   const duplicatePreflight = await inspectMigration005DuplicatePreflightPgInternal(client);
 
+  // Read-only forward security invariant checks for migrations 008-011
+  const forwardSecurityChecks: Array<{ name: string; passed: boolean; details: string }> = [];
+
+  const fwdColRes = await client.query(`
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND (
+        (table_name = 'medicines' AND column_name = 'prescription_id')
+        OR (table_name = 'prescriptions' AND column_name IN ('revoked_at', 'revoked_reason'))
+      )
+  `);
+  const fwdColSet = new Set<string>(
+    (fwdColRes?.rows || []).map((r: any) => `${r.table_name}.${r.column_name}`)
+  );
+  for (const spec of EXPECTED_FORWARD_COLUMNS_009) {
+    const key = `${spec.table}.${spec.column}`;
+    forwardSecurityChecks.push({
+      name: `009 column ${key}`,
+      passed: fwdColSet.has(key),
+      details: fwdColSet.has(key) ? 'present' : 'missing (apply migration 009)',
+    });
+  }
+
+  const fwdTblRes = await client.query(`
+    SELECT c.relname AS table_name, c.relrowsecurity AS rls_enabled,
+           (SELECT COUNT(*)::int FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname) AS policy_count
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = ANY($1::text[])
+  `, [EXPECTED_FORWARD_DEFAULT_DENY_TABLES]);
+  const fwdTblMap = new Map<string, any>(
+    (fwdTblRes?.rows || []).map((r: any) => [String(r.table_name), r])
+  );
+  for (const tbl of EXPECTED_FORWARD_DEFAULT_DENY_TABLES) {
+    const row = fwdTblMap.get(tbl);
+    const ok = Boolean(row && row.rls_enabled === true && Number(row.policy_count) === 0);
+    forwardSecurityChecks.push({
+      name: `010 default-deny table ${tbl}`,
+      passed: ok,
+      details: row
+        ? `rls_enabled=${row.rls_enabled}, policy_count=${row.policy_count}`
+        : 'missing (apply migration 010)',
+    });
+  }
+
+  const fwdFnRes = await client.query(`
+    SELECT
+      p.proname AS function_name,
+      p.prosecdef AS security_definer,
+      p.proconfig AS proconfig,
+      has_function_privilege('public', p.oid, 'EXECUTE') AS public_execute,
+      has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_execute,
+      has_function_privilege('authenticated', p.oid, 'EXECUTE') AS authenticated_execute,
+      has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_role_execute
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = ANY($1::text[])
+  `, [[...EXPECTED_FORWARD_SECURITY_HELPERS, ...EXPECTED_FORWARD_SERVICE_ROLE_RPCS]]);
+  const fwdFnMap = new Map<string, any>(
+    (fwdFnRes?.rows || []).map((r: any) => [String(r.function_name), r])
+  );
+
+  for (const helper of EXPECTED_FORWARD_SECURITY_HELPERS) {
+    const row = fwdFnMap.get(helper);
+    const hasSearchPath =
+      Array.isArray(row?.proconfig) &&
+      row.proconfig.some((c: string) => c.replace(/\s+/g, '') === 'search_path=public,pg_temp');
+    forwardSecurityChecks.push({
+      name: `008-011 helper ${helper}`,
+      passed: Boolean(row && hasSearchPath),
+      details: row
+        ? `prosecdef=${row.security_definer}, proconfig=${JSON.stringify(row.proconfig || [])}`
+        : 'missing',
+    });
+  }
+
+  for (const rpc of EXPECTED_FORWARD_SERVICE_ROLE_RPCS) {
+    const row = fwdFnMap.get(rpc);
+    const hasSearchPath =
+      Array.isArray(row?.proconfig) &&
+      row.proconfig.some((c: string) => c.replace(/\s+/g, '') === 'search_path=public,pg_temp');
+    const grantsOk =
+      row &&
+      row.public_execute === false &&
+      row.anon_execute === false &&
+      row.authenticated_execute === false &&
+      row.service_role_execute === true;
+    forwardSecurityChecks.push({
+      name: `009-011 service_role RPC ${rpc}`,
+      passed: Boolean(row && row.security_definer === true && hasSearchPath && grantsOk),
+      details: row
+        ? `secdef=${row.security_definer}, searchPath=${hasSearchPath}, public=${row.public_execute}, anon=${row.anon_execute}, auth=${row.authenticated_execute}, service=${row.service_role_execute}`
+        : 'missing',
+    });
+  }
+
   return {
     schemaMigrationsExists,
     schemaMigrationsColumns,
@@ -1445,6 +1555,7 @@ export async function auditRemoteMigrationsPg(
     blockingErrors: verification.blockingErrors,
     warnings: verification.warnings,
     ddlChecks,
+    forwardSecurityChecks,
     duplicatePreflight,
   };
 }
@@ -1493,6 +1604,7 @@ export async function runRemoteMigrationAudit(): Promise<RemoteMigrationAuditRep
     console.log('Ledger blocking errors:', JSON.stringify(report.blockingErrors, null, 2));
     console.log('Ledger warnings:', JSON.stringify(report.warnings, null, 2));
     console.log('DDL checks:', JSON.stringify(report.ddlChecks, null, 2));
+    console.log('Forward security checks (008-011):', JSON.stringify(report.forwardSecurityChecks, null, 2));
     console.log('005 duplicate preflight:', JSON.stringify(report.duplicatePreflight, null, 2));
     return report;
   } finally {

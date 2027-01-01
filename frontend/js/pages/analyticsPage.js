@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { escapeHtml, icon } from '../utils.js';
+import { escapeHtml, icon, renderEmptyState, renderErrorState } from '../utils.js';
 
 export const analyticsPage = {
   selectedDays: 30,
@@ -112,7 +112,24 @@ export const analyticsPage = {
     const patientId = api.getActivePatientId();
     const chartSlot = document.getElementById('trend-chart-slot');
     const tableBody = document.getElementById('medicine-breakdown-body');
-    if (!patientId) return;
+    if (!patientId) {
+      document.getElementById('ana-stat-adherence').textContent = '—';
+      document.getElementById('ana-stat-scheduled').textContent = '0';
+      document.getElementById('ana-stat-taken').textContent = '0';
+      document.getElementById('ana-stat-delay').textContent = '—';
+      if (chartSlot) {
+        chartSlot.innerHTML = `<div style="width:100%;">${renderEmptyState({
+          iconName: 'users',
+          title: 'No Patient Selected',
+          description: 'Select an authorized patient under Patients to view adherence metrics.',
+          actionsHtml: '<a href="#patients" class="btn btn-primary btn-sm">Open Patients</a>',
+        })}</div>`;
+      }
+      if (tableBody) {
+        tableBody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:24px; color:var(--text-muted);">No patient selected.</td></tr>`;
+      }
+      return;
+    }
 
     try {
       const res = await api.get('/analytics', { patientId, days: this.selectedDays });
@@ -166,13 +183,27 @@ export const analyticsPage = {
         }
       }
     } catch (err) {
-      window.app.showToast(`Failed to load analytics: ${err.message}`, 'error');
+      if (chartSlot) {
+        chartSlot.innerHTML = `<div style="width:100%;">${renderErrorState({
+          title: 'Unable to load adherence analytics',
+          message: err.message,
+          retryId: 'btn-retry-analytics',
+        })}</div>`;
+        document.getElementById('btn-retry-analytics')?.addEventListener('click', () => this.loadMetrics());
+      } else {
+        window.app.showToast(`Failed to load analytics: ${err.message}`, 'error');
+      }
     }
   },
 
   async exportReport(format) {
     const patientId = api.getActivePatientId();
-    if (!patientId) return;
+    if (!patientId) {
+      window.app.showToast('Select a patient account before exporting.', 'warning');
+      return;
+    }
+    const btn = document.getElementById(format === 'csv' ? 'btn-export-csv' : 'btn-export-pdf');
+    if (btn) btn.disabled = true;
     try {
       const blob = await api.get(`/analytics/export/${format}`, { patientId, days: this.selectedDays });
       const url = window.URL.createObjectURL(blob);
@@ -186,6 +217,8 @@ export const analyticsPage = {
       window.app.showToast(`${format.toUpperCase()} report downloaded.`, 'success');
     } catch (err) {
       window.app.showToast(`Export failed: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   },
 };

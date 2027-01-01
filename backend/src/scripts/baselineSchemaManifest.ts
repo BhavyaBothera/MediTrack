@@ -388,3 +388,72 @@ export const EXPECTED_RLS_ENABLED_TABLES: readonly string[] = [
  */
 export const EXPECTED_DEFAULT_DENY_TABLES: readonly string[] = ['overdue_alert_dispatches'];
 
+/**
+ * Forward security and transactional migrations (008-011).
+ * Kept strictly separate from HISTORICAL_BASELINE_MIGRATIONS (001-005):
+ * baseline repair never inserts 008-011 into schema_migrations, and these
+ * pinned hashes let audit/preflight tooling detect local tampering or partial
+ * weakened deployments.
+ */
+export const FORWARD_HARDENING_MIGRATIONS: ReadonlyArray<{
+  version: string;
+  file: string;
+  expectedSha256: string;
+}> = [
+  {
+    version: '008',
+    file: '008_profile_privilege_and_caretaker_rls.sql',
+    expectedSha256: '35b2d6ca494fa503c4699fce62eb6092b941094ff2d56b6323d93e5b3b731e80',
+  },
+  {
+    version: '009',
+    file: '009_schema_integrity_and_workflows.sql',
+    expectedSha256: 'cd2544944725807608257c06e99f8b3f34fc97255a9c39984d2d992d9c847079',
+  },
+  {
+    version: '010',
+    file: '010_transactional_workflows_and_hardening.sql',
+    expectedSha256: '3ed86d064190ae566d68db2151e83ba8c29466b367cf1ffac1887b534b7b57f9',
+  },
+  {
+    version: '011',
+    file: '011_caretaker_rpcs_and_hardening.sql',
+    expectedSha256: '1e53522c3209fcf5bf97a677805a34cce5574e5e136bf6c24aecaaf6bacfc9ab',
+  },
+] as const;
+
+export const EXPECTED_FORWARD_DEFAULT_DENY_TABLES: readonly string[] = ['rate_limit_buckets'];
+
+export const EXPECTED_FORWARD_COLUMNS_009: ReadonlyArray<{ table: string; column: string }> = [
+  { table: 'medicines', column: 'prescription_id' },
+  { table: 'prescriptions', column: 'revoked_at' },
+  { table: 'prescriptions', column: 'revoked_reason' },
+];
+
+export const EXPECTED_FORWARD_SECURITY_HELPERS: readonly string[] = [
+  'is_active_admin',
+  'is_active_user',
+  'is_trusted_server_context',
+  'caretaker_has_permission',
+  'enforce_profile_privilege_boundary',
+  'enforce_relationship_consent_boundary',
+  'prevent_patient_id_mutation',
+];
+
+export const EXPECTED_FORWARD_SERVICE_ROLE_RPCS: readonly string[] = [
+  'assert_actor_can_access_patient',
+  'adjust_medicine_stock_atomic',
+  'admin_update_user_account',
+  'create_medicine_atomic',
+  'update_medicine_with_schedules_atomic',
+  'confirm_dose_atomic',
+  'revoke_prescription_atomic',
+  'update_prescription_atomic',
+  'invite_caretaker_atomic',
+  'accept_caretaker_invitation_atomic',
+  'update_caretaker_permissions_atomic',
+  'revoke_caretaker_atomic',
+  'consume_rate_limit_atomic',
+  'cleanup_expired_rate_limit_buckets',
+];
+

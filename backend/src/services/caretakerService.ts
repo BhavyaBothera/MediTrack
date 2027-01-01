@@ -18,6 +18,35 @@ export interface InviteCaretakerDTO {
   notificationChannels?: string[];
 }
 
+function mapCaretakerRpcError(error: any, rpcName: string): Error {
+  const msg = String(error?.message || 'Caretaker RPC failed');
+  const err: any = new Error(msg);
+  if (error?.code === 'PGRST202' || msg.includes(rpcName)) {
+    err.message = `Transactional caretaker RPC "${rpcName}" is unavailable until migrations 010 and 011 are applied.`;
+    err.statusCode = 503;
+    return err;
+  }
+  if (error?.code === '42501') {
+    err.statusCode = 403;
+    return err;
+  }
+  if (error?.code === 'P0002') {
+    err.statusCode = 404;
+    return err;
+  }
+  if (error?.code === '23505') {
+    err.message = 'An active or pending invitation already exists for this email.';
+    err.statusCode = 409;
+    return err;
+  }
+  if (error?.code === '22023') {
+    err.statusCode = 400;
+    return err;
+  }
+  err.statusCode = 500;
+  return err;
+}
+
 export class CaretakerService {
   private client: any;
   private notifier: NotificationManager;
@@ -28,7 +57,8 @@ export class CaretakerService {
   }
 
   /**
-   * Patient invites a caretaker with explicit permission scoping.
+   * Patient invites a caretaker atomically via `invite_caretaker_atomic` (migration 011).
+   * Relationship, explicit permissions, and audit log commit together or roll back fully.
    */
   async inviteCaretaker(
     patientId: string,
@@ -38,95 +68,69 @@ export class CaretakerService {
   ): Promise<any> {
     const normalizedEmail = data.inviteEmail.trim().toLowerCase();
     if (patientEmail && patientEmail.trim().toLowerCase() === normalizedEmail) {
-      throw new Error('You cannot invite yourself as a caretaker.');
+      const err: any = new Error('You cannot invite yourself as a caretaker.');
+      err.statusCode = 400;
+      throw err;
     }
 
-    // Prevent duplicate pending or active relationship for same email
-    const { data: existingRel } = await this.client
-      .from('patient_caretaker_relationships')
-      .select('id, status')
-      .eq('patient_id', patientId)
-      .ilike('invite_email', normalizedEmail)
-      .in('status', ['pending', 'accepted'])
-      .maybeSingle();
-
-    if (existingRel) {
-      throw new Error(
-        existingRel.status === 'accepted'
-          ? 'This caretaker already has active access.'
-          : 'A pending invitation already exists for this email.'
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Transactional caretaker RPC "invite_caretaker_atomic" is unavailable until migration 011 is applied.'
       );
-    }
-
-    // Check if caretaker profile already exists for this email
-    const { data: existingUser } = await this.client
-      .from('profiles')
-      .select('id, is_active')
-      .ilike('email', normalizedEmail)
-      .maybeSingle();
-
-    if (existingUser?.id === patientId) {
-      throw new Error('You cannot invite yourself as a caretaker.');
+      err.statusCode = 503;
+      throw err;
     }
 
     const permissionLevel: CaretakerPermissionLevel = data.permissionLevel || 'primary';
     const isReadOnly = permissionLevel === 'read_only';
+    const inviteToken = crypto.randomBytes(24).toString('hex');
 
-    const { data: relationship, error: relError } = await this.client
-      .from('patient_caretaker_relationships')
-      .insert({
-        patient_id: patientId,
-        caretaker_id: existingUser?.id || null,
-        invite_email: normalizedEmail,
-        invite_phone: data.invitePhone || null,
-        relationship_type: data.relationshipType || 'family',
-        status: 'pending',
-      })
-      .select('*')
-      .single();
+    const { data: rpcResult, error: rpcErr } = await this.client.rpc('invite_caretaker_atomic', {
+      p_patient_id: patientId,
+      p_invite_email: normalizedEmail,
+      p_invite_phone: data.invitePhone || null,
+      p_relationship_type: data.relationshipType || 'family',
+      p_permission_level: permissionLevel,
+      p_can_receive_overdue_alerts: data.canReceiveOverdueAlerts ?? true,
+      p_can_receive_missed_alerts: data.canReceiveMissedAlerts ?? true,
+      p_can_receive_stock_alerts: data.canReceiveStockAlerts ?? true,
+      p_can_receive_daily_summary: data.canReceiveDailySummary ?? true,
+      p_can_receive_weekly_reports: data.canReceiveWeeklyReports ?? true,
+      p_can_edit_medicines: isReadOnly ? false : (data.canEditMedicines ?? false),
+      p_can_confirm_doses: isReadOnly ? false : (data.canConfirmDoses ?? true),
+      p_notification_channels: data.notificationChannels || ['in_app', 'email'],
+      p_invite_token: inviteToken,
+    });
 
-    if (relError || !relationship) {
-      throw new Error(`Failed to create caretaker invite: ${relError?.message || 'Unknown error'}`);
+    if (rpcErr || !rpcResult) {
+      throw mapCaretakerRpcError(rpcErr || new Error('No invitation returned'), 'invite_caretaker_atomic');
     }
 
-    // Insert permissions (fail closed & roll back relationship if permissions fail)
-    const { data: permissions, error: permError } = await this.client
-      .from('caretaker_permissions')
-      .insert({
-        relationship_id: relationship.id,
-        permission_level: permissionLevel,
-        can_receive_overdue_alerts: data.canReceiveOverdueAlerts ?? true,
-        can_receive_missed_alerts: data.canReceiveMissedAlerts ?? true,
-        can_receive_stock_alerts: data.canReceiveStockAlerts ?? true,
-        can_receive_daily_summary: data.canReceiveDailySummary ?? true,
-        can_receive_weekly_reports: data.canReceiveWeeklyReports ?? true,
-        can_edit_medicines: isReadOnly ? false : (data.canEditMedicines ?? false),
-        can_confirm_doses: isReadOnly ? false : (data.canConfirmDoses ?? true),
-        notification_channels: data.notificationChannels || ['in_app', 'email'],
-      })
-      .select('*')
-      .single();
+    const payload = Array.isArray(rpcResult) ? rpcResult[0] : rpcResult;
+    const relationship = payload?.relationship;
+    const permissions = payload?.permissions;
+    const existingUserId = payload?.existing_user_id;
+    const existingUserActive = Boolean(payload?.existing_user_active);
 
-    if (permError) {
-      await this.client
-        .from('patient_caretaker_relationships')
-        .delete()
-        .eq('id', relationship.id);
-      throw new Error(`Failed to initialize caretaker permissions: ${permError.message}`);
+    if (existingUserId && existingUserActive) {
+      await this.notifier
+        .notifyUser({
+          recipientId: existingUserId,
+          patientId,
+          type: 'system',
+          title: 'Caretaker Invitation',
+          message: `${patientName} has invited you to be their caretaker on MediTrack. Review the invitation in your Caretakers page.`,
+          severity: 'info',
+        })
+        .catch(err => {
+          console.warn('[CaretakerService] Warning notifying invited caretaker:', err?.message || err);
+        });
     }
 
-    if (existingUser?.id && existingUser.is_active !== false) {
-      await this.notifier.notifyUser({
-        recipientId: existingUser.id,
-        patientId,
-        type: 'system',
-        title: 'Caretaker Invitation',
-        message: `${patientName} has invited you to be their caretaker on MediTrack. Review the invitation in your Caretakers page.`,
-        severity: 'info',
-      });
-    }
-
-    return { ...relationship, caretaker_permissions: permissions ? [permissions] : [] };
+    return {
+      ...relationship,
+      caretaker_permissions: permissions ? [permissions] : [],
+    };
   }
 
   /**
@@ -253,22 +257,10 @@ export class CaretakerService {
     });
 
     if (rpcErr || !updated) {
-      const msg = String(rpcErr?.message || 'Invitation could not be accepted');
-      const err: any = new Error(msg);
-      if (rpcErr?.code === 'PGRST202' || msg.includes('accept_caretaker_invitation_atomic')) {
-        err.message =
-          'Transactional invitation acceptance RPC "accept_caretaker_invitation_atomic" is unavailable until migration 010 is applied.';
-        err.statusCode = 503;
-      } else if (rpcErr?.code === 'P0002') {
-        err.statusCode = 404;
-      } else if (rpcErr?.code === '42501') {
-        err.statusCode = 403;
-      } else if (rpcErr?.code === '22023') {
-        err.statusCode = 400;
-      } else {
-        err.statusCode = 500;
-      }
-      throw err;
+      throw mapCaretakerRpcError(
+        rpcErr || new Error('Invitation could not be accepted'),
+        'accept_caretaker_invitation_atomic'
+      );
     }
 
     const relationship = Array.isArray(updated) ? updated[0] : updated;
@@ -290,29 +282,18 @@ export class CaretakerService {
   }
 
   /**
-   * Patient updates permissions on an existing relationship.
+   * Patient updates permissions atomically via `update_caretaker_permissions_atomic` (migration 011).
    */
   async updatePermissions(
     relationshipId: string,
     patientId: string,
     updates: Partial<InviteCaretakerDTO>
   ): Promise<any> {
-    const { data: rel, error: relErr } = await this.client
-      .from('patient_caretaker_relationships')
-      .select('id, status')
-      .eq('id', relationshipId)
-      .eq('patient_id', patientId)
-      .maybeSingle();
-
-    if (relErr || !rel) {
-      const notFound: any = new Error('Caretaker relationship not found');
-      notFound.statusCode = 404;
-      throw notFound;
-    }
-
-    if (rel.status === 'revoked') {
-      const err: any = new Error('Cannot update permissions for a revoked caretaker');
-      err.statusCode = 400;
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Transactional caretaker RPC "update_caretaker_permissions_atomic" is unavailable until migration 011 is applied.'
+      );
+      err.statusCode = 503;
       throw err;
     }
 
@@ -327,55 +308,47 @@ export class CaretakerService {
     if (updates.canConfirmDoses !== undefined) payload.can_confirm_doses = updates.canConfirmDoses;
     if (updates.notificationChannels !== undefined) payload.notification_channels = updates.notificationChannels;
 
-    if (updates.permissionLevel === 'read_only') {
-      payload.can_edit_medicines = false;
-      payload.can_confirm_doses = false;
+    const { data: perms, error } = await this.client.rpc('update_caretaker_permissions_atomic', {
+      p_relationship_id: relationshipId,
+      p_patient_id: patientId,
+      p_updates: payload,
+    });
+
+    if (error || !perms) {
+      throw mapCaretakerRpcError(
+        error || new Error('Failed to update caretaker permissions'),
+        'update_caretaker_permissions_atomic'
+      );
     }
 
-    const { data: perms, error } = await this.client
-      .from('caretaker_permissions')
-      .update(payload)
-      .eq('relationship_id', relationshipId)
-      .select('*')
-      .single();
-
-    if (error) throw error;
-    return perms;
+    return Array.isArray(perms) ? perms[0] : perms;
   }
 
   /**
-   * Revoke caretaker access immediately, rotate invite token, and record an audit event.
+   * Revoke caretaker access atomically, rotate invite token, and record an audit log
+   * via `revoke_caretaker_atomic` (migration 011).
    */
   async revokeCaretaker(relationshipId: string, patientId: string): Promise<void> {
-    const rotatedToken = crypto.randomBytes(24).toString('hex');
-    const { data, error } = await this.client
-      .from('patient_caretaker_relationships')
-      .update({
-        status: 'revoked',
-        invite_token: rotatedToken,
-        responded_at: new Date().toISOString(),
-      })
-      .eq('id', relationshipId)
-      .eq('patient_id', patientId)
-      .select('id, caretaker_id')
-      .maybeSingle();
-
-    if (error) throw error;
-    if (!data) {
-      const notFound: any = new Error('Caretaker relationship not found or access denied');
-      notFound.statusCode = 404;
-      throw notFound;
+    if (typeof this.client.rpc !== 'function') {
+      const err: any = new Error(
+        'Transactional caretaker RPC "revoke_caretaker_atomic" is unavailable until migration 011 is applied.'
+      );
+      err.statusCode = 503;
+      throw err;
     }
 
-    const { error: auditErr } = await this.client.from('audit_logs').insert({
-      user_id: patientId,
-      action: 'revoke_caretaker',
-      entity_type: 'patient_caretaker_relationship',
-      entity_id: data.id,
-      new_values: { status: 'revoked', caretaker_id: data.caretaker_id ?? null },
+    const rotatedToken = crypto.randomBytes(24).toString('hex');
+    const { data, error } = await this.client.rpc('revoke_caretaker_atomic', {
+      p_relationship_id: relationshipId,
+      p_patient_id: patientId,
+      p_rotated_token: rotatedToken,
     });
-    if (auditErr) {
-      console.warn('[CaretakerService] Warning writing revoke_caretaker audit log:', auditErr.message);
+
+    if (error || !data) {
+      throw mapCaretakerRpcError(
+        error || new Error('Failed to revoke caretaker'),
+        'revoke_caretaker_atomic'
+      );
     }
   }
 }

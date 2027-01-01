@@ -9,6 +9,9 @@ import {
 } from '../utils.js';
 
 export const prescriptionsPage = {
+  doctorsCache: [],
+  prescriptionsCache: [],
+
   async render() {
     const user = api.getUser();
     const isOwnerView = !user || api.getActivePatientId() === user.id;
@@ -32,10 +35,10 @@ export const prescriptionsPage = {
         <div class="skeleton-dose-card skeleton-shimmer" style="height:180px;"></div>
       </div>
 
-      <div class="modal-backdrop" id="pres-modal">
-        <div class="modal-content" style="max-width:560px;">
+      <div class="modal-backdrop" id="pres-modal" role="dialog" aria-modal="true" aria-labelledby="pres-modal-title">
+        <div class="modal-content" style="max-width:580px;">
           <div class="modal-header">
-            <h3>Upload Prescription Document</h3>
+            <h3 id="pres-modal-title">Upload Prescription Document</h3>
             <button type="button" class="btn-icon" id="btn-close-pres-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="pres-form">
@@ -47,24 +50,31 @@ export const prescriptionsPage = {
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label" for="form-pres-doctor">Prescribing Doctor</label>
-                  <input type="text" id="form-pres-doctor" class="form-control" placeholder="Optional" />
+                  <label class="form-label" for="form-pres-doctor-id">Directory Doctor (Optional)</label>
+                  <select id="form-pres-doctor-id" class="form-select">
+                    <option value="">Not linked</option>
+                  </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label" for="form-pres-date">Prescription Date *</label>
-                  <input type="date" id="form-pres-date" class="form-control" value="${todayLocalIso()}" required />
+                  <label class="form-label" for="form-pres-doctor">Prescribing Doctor Name</label>
+                  <input type="text" id="form-pres-doctor" class="form-control" placeholder="Optional override" />
                 </div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
+                  <label class="form-label" for="form-pres-date">Prescription Date *</label>
+                  <input type="date" id="form-pres-date" class="form-control" value="${todayLocalIso()}" required />
+                </div>
+                <div class="form-group">
                   <label class="form-label" for="form-pres-valid">Valid Until (Optional)</label>
                   <input type="date" id="form-pres-valid" class="form-control" />
                 </div>
-                <div class="form-group">
-                  <label class="form-label" for="form-pres-diag">Diagnosis / Reason</label>
-                  <input type="text" id="form-pres-diag" class="form-control" placeholder="Optional" />
-                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="form-pres-diag">Diagnosis / Reason</label>
+                <input type="text" id="form-pres-diag" class="form-control" placeholder="Optional" />
               </div>
 
               <div class="form-group" style="margin-bottom:0;">
@@ -79,13 +89,68 @@ export const prescriptionsPage = {
           </form>
         </div>
       </div>
+
+      <div class="modal-backdrop" id="pres-edit-modal" role="dialog" aria-modal="true" aria-labelledby="pres-edit-modal-title">
+        <div class="modal-content" style="max-width:560px;">
+          <div class="modal-header">
+            <h3 id="pres-edit-modal-title">Edit Prescription Metadata</h3>
+            <button type="button" class="btn-icon" id="btn-close-pres-edit" aria-label="Close">${icon('x', 16)}</button>
+          </div>
+          <form id="pres-edit-form">
+            <div class="modal-body">
+              <input type="hidden" id="edit-pres-id" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label" for="edit-pres-doctor-id">Directory Doctor (Optional)</label>
+                  <select id="edit-pres-doctor-id" class="form-select">
+                    <option value="">Not linked</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="edit-pres-doctor">Prescribing Doctor Name</label>
+                  <input type="text" id="edit-pres-doctor" class="form-control" placeholder="Optional override" />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label" for="edit-pres-date">Prescription Date *</label>
+                  <input type="date" id="edit-pres-date" class="form-control" required />
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="edit-pres-valid">Valid Until (Optional)</label>
+                  <input type="date" id="edit-pres-valid" class="form-control" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="edit-pres-diag">Diagnosis / Reason</label>
+                <input type="text" id="edit-pres-diag" class="form-control" placeholder="Optional" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="edit-pres-notes">Notes</label>
+                <textarea id="edit-pres-notes" class="form-control" rows="2" placeholder="Optional notes"></textarea>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label" for="edit-pres-summary">Revision Summary</label>
+                <input type="text" id="edit-pres-summary" class="form-control" placeholder="e.g. Linked prescribing doctor" maxlength="240" />
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" id="btn-cancel-pres-edit">Cancel</button>
+              <button type="submit" class="btn btn-primary" id="btn-submit-pres-edit">Save Changes</button>
+            </div>
+          </form>
+        </div>
+      </div>
     `;
   },
 
   async init() {
     const modal = document.getElementById('pres-modal');
+    const editModal = document.getElementById('pres-edit-modal');
     const form = document.getElementById('pres-form');
+    const editForm = document.getElementById('pres-edit-form');
     const closeModal = () => modal?.classList.remove('active');
+    const closeEditModal = () => editModal?.classList.remove('active');
 
     document.getElementById('btn-open-upload-pres')?.addEventListener('click', () => {
       form?.reset();
@@ -97,6 +162,24 @@ export const prescriptionsPage = {
     modal?.addEventListener('click', e => {
       if (e.target === modal) closeModal();
     });
+
+    document.getElementById('btn-close-pres-edit')?.addEventListener('click', closeEditModal);
+    document.getElementById('btn-cancel-pres-edit')?.addEventListener('click', closeEditModal);
+    editModal?.addEventListener('click', e => {
+      if (e.target === editModal) closeEditModal();
+    });
+
+    const wireDoctorAutoFill = (selectId, inputId) => {
+      document.getElementById(selectId)?.addEventListener('change', e => {
+        const selected = this.doctorsCache.find(d => d.id === e.currentTarget.value);
+        const nameInput = document.getElementById(inputId);
+        if (selected && nameInput && !nameInput.value.trim()) {
+          nameInput.value = selected.name;
+        }
+      });
+    };
+    wireDoctorAutoFill('form-pres-doctor-id', 'form-pres-doctor');
+    wireDoctorAutoFill('edit-pres-doctor-id', 'edit-pres-doctor');
 
     form?.addEventListener('submit', async e => {
       e.preventDefault();
@@ -112,6 +195,8 @@ export const prescriptionsPage = {
 
       const formData = new FormData();
       formData.append('prescriptionFile', file);
+      const doctorId = document.getElementById('form-pres-doctor-id').value;
+      if (doctorId) formData.append('doctorId', doctorId);
       formData.append('doctorName', document.getElementById('form-pres-doctor').value.trim());
       formData.append('prescriptionDate', document.getElementById('form-pres-date').value);
       const validUntil = document.getElementById('form-pres-valid').value;
@@ -131,7 +216,55 @@ export const prescriptionsPage = {
       }
     });
 
-    await this.loadPrescriptions();
+    editForm?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const id = document.getElementById('edit-pres-id').value;
+      const btn = document.getElementById('btn-submit-pres-edit');
+      if (btn) btn.disabled = true;
+
+      const payload = {
+        doctor_id: document.getElementById('edit-pres-doctor-id').value || null,
+        doctor_name: document.getElementById('edit-pres-doctor').value.trim() || null,
+        prescription_date: document.getElementById('edit-pres-date').value,
+        valid_until: document.getElementById('edit-pres-valid').value || null,
+        diagnosis: document.getElementById('edit-pres-diag').value.trim() || null,
+        notes: document.getElementById('edit-pres-notes').value.trim() || null,
+      };
+      const summary = document.getElementById('edit-pres-summary').value.trim();
+      if (summary.length >= 2) payload.change_summary = summary;
+
+      try {
+        await api.put(`/prescriptions/${id}`, payload);
+        window.app.showToast('Prescription updated and revision logged.', 'success');
+        closeEditModal();
+        await this.loadPrescriptions();
+      } catch (err) {
+        window.app.showToast(err.message, 'error');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    await Promise.all([this.loadDoctorsDropdown(), this.loadPrescriptions()]);
+  },
+
+  async loadDoctorsDropdown() {
+    const patientId = api.getActivePatientId();
+    if (!patientId) return;
+    try {
+      const res = await api.get('/doctors', { patientId });
+      const doctors = res.doctors || [];
+      this.doctorsCache = doctors;
+      const options = `<option value="">Not linked</option>${doctors.map(d =>
+        `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${d.specialization ? ` (${escapeHtml(d.specialization)})` : ''}</option>`
+      ).join('')}`;
+      const uploadSel = document.getElementById('form-pres-doctor-id');
+      const editSel = document.getElementById('edit-pres-doctor-id');
+      if (uploadSel) uploadSel.innerHTML = options;
+      if (editSel) editSel.innerHTML = options;
+    } catch {
+      // Non-blocking
+    }
   },
 
   async loadPrescriptions() {
@@ -153,6 +286,7 @@ export const prescriptionsPage = {
     try {
       const res = await api.get('/prescriptions', { patientId });
       const prescriptions = res.prescriptions || [];
+      this.prescriptionsCache = prescriptions;
 
       if (prescriptions.length === 0) {
         slot.innerHTML = renderEmptyState({
@@ -170,8 +304,14 @@ export const prescriptionsPage = {
       slot.innerHTML = prescriptions.map(p => {
         const isRevoked = p.status === 'revoked';
         const suggestions = Array.isArray(p.ocr_data) ? p.ocr_data : [];
+        const doc = p.doctors || null;
+        const displayDoctor = doc?.name || p.doctor_name || '';
+        const docMeta = doc ? [doc.specialization, doc.clinic_hospital, doc.phone].filter(Boolean).join(' • ') : '';
+        const revisions = Array.isArray(p.prescription_revisions)
+          ? [...p.prescription_revisions].sort((a, b) => (b.revision_number || 0) - (a.revision_number || 0))
+          : [];
         return `
-          <div class="med-card" style="${isRevoked ? 'opacity:0.72;' : ''}">
+          <div class="med-card" style="${isRevoked ? 'opacity:0.76;' : ''}">
             <div>
               <div class="med-card-header">
                 <div class="med-icon">${icon('fileText', 18)}</div>
@@ -179,8 +319,9 @@ export const prescriptionsPage = {
               </div>
 
               <div class="med-details" style="margin-top:12px;">
-                <h3>${escapeHtml(p.doctor_name ? `Dr. ${p.doctor_name}` : 'Prescription Document')}</h3>
-                <p style="font-size:12px; color:var(--text-muted);">${escapeHtml(p.prescription_date)} • ${escapeHtml(p.file_name || 'document')}</p>
+                <h3>${escapeHtml(displayDoctor || 'Prescription Document')}</h3>
+                ${docMeta ? `<p style="font-size:12px; color:var(--primary-600); font-weight:500;">${escapeHtml(docMeta)}</p>` : ''}
+                <p style="font-size:12px; color:var(--text-muted); margin-top:2px;">${escapeHtml(p.prescription_date)} • ${escapeHtml(p.file_name || 'document')}</p>
                 ${p.valid_until ? `<p style="font-size:12px; color:var(--text-muted);">Valid until: ${escapeHtml(p.valid_until)}</p>` : ''}
                 ${p.diagnosis ? `<p style="margin-top:6px;"><strong>Diagnosis:</strong> ${escapeHtml(p.diagnosis)}</p>` : ''}
                 ${p.notes ? `<p style="font-size:12.5px; color:var(--text-secondary); margin-top:6px;">${escapeHtml(p.notes)}</p>` : ''}
@@ -194,18 +335,45 @@ export const prescriptionsPage = {
                     </ul>
                   </div>
                 ` : ''}
+
+                ${revisions.length > 0 ? `
+                  <details style="margin-top:10px; font-size:12px; color:var(--text-muted);">
+                    <summary style="cursor:pointer; font-weight:600;">Revision History (${revisions.length})</summary>
+                    <ul style="padding-left:16px; margin-top:6px; display:grid; gap:3px;">
+                      ${revisions.slice(0, 5).map(r => `<li>v${escapeHtml(r.revision_number)}: ${escapeHtml(r.change_summary)}</li>`).join('')}
+                    </ul>
+                  </details>
+                ` : ''}
               </div>
             </div>
 
-            <div style="display:flex; gap:8px; margin-top:8px;">
+            <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
               ${!isRevoked ? `
-                <button type="button" class="btn btn-primary btn-sm btn-view-pres" style="flex:1;" data-id="${escapeHtml(p.id)}">${icon('lock', 14)} View Signed Link</button>
+                <button type="button" class="btn btn-primary btn-sm btn-view-pres" style="flex:1;" data-id="${escapeHtml(p.id)}">${icon('lock', 14)} View</button>
+                ${isOwner ? `<button type="button" class="btn btn-outline btn-sm btn-edit-pres" data-id="${escapeHtml(p.id)}">${icon('edit', 14)} Edit</button>` : ''}
                 ${isOwner ? `<button type="button" class="btn btn-danger btn-sm btn-revoke-pres" data-id="${escapeHtml(p.id)}">Revoke</button>` : ''}
               ` : '<span style="font-size:12px; color:var(--text-muted);">Document access revoked &amp; removed.</span>'}
             </div>
           </div>
         `;
       }).join('');
+
+      slot.querySelectorAll('.btn-edit-pres').forEach(btn => {
+        btn.addEventListener('click', e => {
+          const id = e.currentTarget.getAttribute('data-id');
+          const pres = this.prescriptionsCache.find(p => p.id === id);
+          if (!pres) return;
+          document.getElementById('edit-pres-id').value = pres.id;
+          document.getElementById('edit-pres-doctor-id').value = pres.doctor_id || '';
+          document.getElementById('edit-pres-doctor').value = pres.doctor_name || '';
+          document.getElementById('edit-pres-date').value = pres.prescription_date || todayLocalIso();
+          document.getElementById('edit-pres-valid').value = pres.valid_until || '';
+          document.getElementById('edit-pres-diag').value = pres.diagnosis || '';
+          document.getElementById('edit-pres-notes').value = pres.notes || '';
+          document.getElementById('edit-pres-summary').value = '';
+          document.getElementById('pres-edit-modal')?.classList.add('active');
+        });
+      });
 
       slot.querySelectorAll('.btn-view-pres').forEach(btn => {
         btn.addEventListener('click', async e => {

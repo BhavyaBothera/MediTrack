@@ -31,7 +31,9 @@ export class NotificationController {
   async getNotifications(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { page, limit, offset } = parsePagination(req.query as Record<string, any>, { limit: 50, maxLimit: 100 });
-      const { data, error, count } = await this.client
+      const unreadOnly = String(req.query.unread || '').trim().toLowerCase() === 'true';
+
+      let query = this.client
         .from('notifications')
         .select(
           `
@@ -40,7 +42,13 @@ export class NotificationController {
         `,
           { count: 'exact' }
         )
-        .eq('recipient_id', req.user!.id)
+        .eq('recipient_id', req.user!.id);
+
+      if (unreadOnly) {
+        query = query.eq('is_read', false);
+      }
+
+      const { data, error, count } = await query
         .order('created_at', { ascending: false })
         .range(offset, offset + limit - 1);
 

@@ -696,9 +696,13 @@ export class NotificationOutbox {
       });
     }
 
-    const { error: updateErr } = await updateQuery.select('id');
+    const { data: updatedRows, error: updateErr } = await updateQuery.select('id');
     if (updateErr) {
       console.error(`[NotificationOutbox] Failed marking missing provider state for job ${job.id}:`, updateErr.message);
+      return;
+    }
+    if (!updatedRows || updatedRows.length === 0) {
+      console.warn(`[NotificationOutbox] Fencing rejection releasing missing-provider job ${job.id}.`);
       return;
     }
 
@@ -1064,7 +1068,8 @@ export class NotificationOutbox {
     const { data: processingLogs, error } = await this.client
       .from('notification_delivery_logs')
       .select('id, notification_id, status, provider_response')
-      .eq('status', 'pending');
+      .eq('status', 'pending')
+      .is('delivered_at', null);
 
     if (error || !processingLogs || processingLogs.length === 0) {
       return 0;
@@ -1108,7 +1113,8 @@ export class NotificationOutbox {
             error_message: recoveredMeta.last_error,
           })
           .eq('id', log.id)
-          .eq('status', 'pending');
+          .eq('status', 'pending')
+          .is('delivered_at', null);
 
         if (currentClaimToken && currentWorkerId) {
           recoverQuery = recoverQuery.contains('provider_response', {
@@ -1116,9 +1122,17 @@ export class NotificationOutbox {
             worker_id: currentWorkerId,
             outbox_state: 'processing',
           });
+        } else {
+          recoverQuery = recoverQuery.contains('provider_response', {
+            outbox_state: 'processing',
+          });
         }
 
-        const { data: updated } = await recoverQuery.select('id');
+        const { data: updated, error: recoverErr } = await recoverQuery.select('id');
+        if (recoverErr) {
+          console.warn(`[NotificationOutbox] Failed recovering stalled job ${log.id}:`, recoverErr.message);
+          continue;
+        }
 
         if (updated && updated.length > 0) {
           recovered++;

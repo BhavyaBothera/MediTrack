@@ -27,13 +27,20 @@ import {
 import {
   EXPECTED_COLUMN_COMMENTS,
   EXPECTED_CONSTRAINTS,
+  EXPECTED_FORWARD_COLUMNS_009,
+  EXPECTED_FORWARD_DEFAULT_DENY_TABLES,
+  EXPECTED_FORWARD_SECURITY_HELPERS,
+  EXPECTED_FORWARD_SERVICE_ROLE_RPCS,
   EXPECTED_INDEXES,
   EXPECTED_RLS_POLICIES,
   EXPECTED_TRIGGERS,
+  FORWARD_HARDENING_MIGRATIONS,
   extractExpectedColumnsFromMigrations,
   normalizeSqlExpr,
   normalizeTriggerDef,
 } from './baselineSchemaManifest';
+
+export { FORWARD_HARDENING_MIGRATIONS };
 
 /**
  * Resolves the ONLY project baseline ledger repair may target.
@@ -229,6 +236,7 @@ export interface BaselinePreflightReport {
   storageBucketOk: boolean;
   overdueRlsAudit: OverdueRlsAuditState;
   duplicatePreflight005: Migration005PreflightReport;
+  forwardSecurityIssues: string[];
   failures: string[];
 }
 
@@ -358,6 +366,27 @@ export function validateLocalBaselineMigrations(
       `[BASELINE CHECKSUM MISMATCH] Local migration ${SECURITY_DEFINER_HARDENING_MIGRATION.file} SHA-256 (${hardeningSha}) ` +
         `does not match the pinned SECURITY DEFINER hardening checksum (${SECURITY_DEFINER_HARDENING_MIGRATION.expectedSha256}).`
     );
+  }
+
+  // Forward security migrations 008-011 must remain present, non-destructive, and
+  // match their pinned SHA-256 hashes (never silently bypassed; never inserted by
+  // historical 001-005 baseline repair).
+  for (const fwd of FORWARD_HARDENING_MIGRATIONS) {
+    const fwdPath = path.join(migrationsDir, fwd.file);
+    if (!fs.existsSync(fwdPath)) {
+      throw new Error(
+        `[BASELINE LOCAL INVALID] Required forward security migration missing: ${fwd.file}`
+      );
+    }
+    const fwdSql = fs.readFileSync(fwdPath, 'utf-8');
+    assertNonDestructiveSql(fwdSql, fwd.file);
+    const fwdSha = crypto.createHash('sha256').update(fwdSql, 'utf-8').digest('hex').toLowerCase();
+    if (fwdSha !== fwd.expectedSha256) {
+      throw new Error(
+        `[BASELINE CHECKSUM MISMATCH] Local forward migration ${fwd.file} SHA-256 (${fwdSha}) ` +
+          `does not match the pinned checksum (${fwd.expectedSha256}).`
+      );
+    }
   }
 
   const expectedFunctionBodies = new Map<string, string>();
@@ -1144,6 +1173,84 @@ export async function verifyBaselineRepairInvariantsPg(
     failures.push(formatMigration005PreflightError(duplicatePreflight005));
   }
 
+  // 12. Forward security invariants (008-011): if any forward object already exists
+  // remotely, verify it has not been weakened (missing search_path, unsafe grants, or
+  // disabled RLS on default-deny tables). Never modifies or inserts 008-011 rows.
+  const forwardSecurityIssues: string[] = [];
+  for (const tblName of EXPECTED_FORWARD_DEFAULT_DENY_TABLES) {
+    const tbl = tblMap.get(tblName);
+    if (!tbl) continue;
+    const pols = allPolicies.filter(p => p.schemaname === 'public' && p.tablename === tblName);
+    if (tbl.rls_enabled !== true) {
+      forwardSecurityIssues.push(`Forward table public.${tblName} has RLS disabled.`);
+    }
+    if (pols.length > 0) {
+      forwardSecurityIssues.push(
+        `Forward default-deny table public.${tblName} has unexpected policies: ${pols.map(p => p.policyname).join(', ')}`
+      );
+    }
+  }
+
+  const fwdFnRows = fnRes?.rows || [];
+  const fwdFnByName = new Map<string, any[]>();
+  for (const r of fwdFnRows) {
+    const name = String(r.function_name);
+    const list = fwdFnByName.get(name) || [];
+    list.push(r);
+    fwdFnByName.set(name, list);
+  }
+
+  for (const helper of EXPECTED_FORWARD_SECURITY_HELPERS) {
+    const rows = fwdFnByName.get(helper) || [];
+    for (const r of rows) {
+      const hasSearchPath =
+        Array.isArray(r.proconfig) &&
+        r.proconfig.some((cfg: string) => cfg.replace(/\s+/g, '') === 'search_path=public,pg_temp');
+      if (!hasSearchPath) {
+        forwardSecurityIssues.push(
+          `Forward helper public.${helper} is missing pinned search_path=public, pg_temp.`
+        );
+      }
+    }
+  }
+
+  for (const rpc of EXPECTED_FORWARD_SERVICE_ROLE_RPCS) {
+    const rows = fwdFnByName.get(rpc) || [];
+    for (const r of rows) {
+      const hasSearchPath =
+        Array.isArray(r.proconfig) &&
+        r.proconfig.some((cfg: string) => cfg.replace(/\s+/g, '') === 'search_path=public,pg_temp');
+      if (r.security_definer !== true || !hasSearchPath) {
+        forwardSecurityIssues.push(
+          `Forward RPC public.${rpc} must be SECURITY DEFINER with search_path=public, pg_temp.`
+        );
+      }
+      if (
+        r.public_execute !== false ||
+        r.anon_execute !== false ||
+        r.authenticated_execute !== false ||
+        r.service_role_execute !== true
+      ) {
+        forwardSecurityIssues.push(
+          `Forward RPC public.${rpc} must grant EXECUTE solely to service_role ` +
+            `(public=${r.public_execute}, anon=${r.anon_execute}, authenticated=${r.authenticated_execute}, service_role=${r.service_role_execute}).`
+        );
+      }
+    }
+  }
+
+  for (const colSpec of EXPECTED_FORWARD_COLUMNS_009) {
+    const key = `${colSpec.table}.${colSpec.column}`;
+    if (remoteColMap.has(key)) {
+      // Presence is acceptable only when migrations 009+ are intentionally applied.
+      continue;
+    }
+  }
+
+  if (forwardSecurityIssues.length > 0) {
+    failures.push(...forwardSecurityIssues);
+  }
+
   return {
     approvedProjectRef: resolveBaselineRepairProjectRef(),
     transactionState,
@@ -1170,6 +1277,7 @@ export async function verifyBaselineRepairInvariantsPg(
     storageBucketOk,
     overdueRlsAudit,
     duplicatePreflight005,
+    forwardSecurityIssues,
     failures,
   };
 }

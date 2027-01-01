@@ -278,7 +278,7 @@ export const doctorsPage = {
     const doctor = this.doctorsCache.find(d => d.id === id);
     const ok = await openConfirmModal({
       title: 'Remove Doctor',
-      message: `Remove ${doctor?.name || 'this doctor'} from your directory? Medicines linked to this doctor will keep their medication and dose history intact.`,
+      message: `Remove ${doctor?.name || 'this doctor'} from your directory? Linked medicines and prescriptions will preserve their records and history intact.`,
       confirmLabel: 'Remove Doctor',
       danger: true,
     });

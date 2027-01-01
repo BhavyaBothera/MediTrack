@@ -239,3 +239,15 @@ export const doctorSchema = z
 
 export const updateDoctorSchema = doctorSchema.partial().omit({ patientId: true });
 
+export const updatePrescriptionSchema = z
+  .object({
+    doctor_id: z.string().uuid().optional().nullable(),
+    doctor_name: z.string().trim().max(160).optional().nullable(),
+    prescription_date: z.string().regex(DATE_YYYYMMDD_REGEX, 'Use YYYY-MM-DD format').optional(),
+    valid_until: z.string().regex(DATE_YYYYMMDD_REGEX, 'Use YYYY-MM-DD format').optional().nullable(),
+    diagnosis: z.string().trim().max(300).optional().nullable(),
+    notes: z.string().trim().max(2000).optional().nullable(),
+    change_summary: z.string().trim().min(2).max(240).optional(),
+  })
+  .strict();
+

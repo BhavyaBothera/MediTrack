@@ -152,13 +152,16 @@ export const schedulePage = {
 
       listSlot.querySelectorAll('.btn-mark-taken').forEach(btn => {
         btn.addEventListener('click', async e => {
-          const doseId = e.currentTarget.getAttribute('data-id');
+          const target = e.currentTarget;
+          const doseId = target.getAttribute('data-id');
+          target.disabled = true;
           try {
             await api.post(`/doses/${doseId}/take`, {});
             window.app.showToast('Dose confirmed as taken.', 'success');
             await this.loadDoses();
           } catch (err) {
             window.app.showToast(err.message, 'error');
+            target.disabled = false;
           }
         });
       });

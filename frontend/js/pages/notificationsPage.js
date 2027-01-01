@@ -80,12 +80,12 @@ export const notificationsPage = {
     if (!slot) return;
 
     try {
-      const pageLimit = this.filterUnread ? 100 : 30;
-      const res = await api.get('/notifications', { page: this.page, limit: pageLimit });
-      let notifs = res.notifications || [];
-      if (this.filterUnread) {
-        notifs = notifs.filter(n => !n.is_read);
-      }
+      const res = await api.get('/notifications', {
+        page: this.page,
+        limit: 30,
+        unread: this.filterUnread ? 'true' : undefined,
+      });
+      const notifs = res.notifications || [];
 
       if (notifs.length === 0) {
         slot.innerHTML = `<div style="padding:28px;">${renderEmptyState({
@@ -159,7 +159,7 @@ export const notificationsPage = {
       });
 
       const total = res.pagination?.total ?? notifs.length;
-      const totalPages = this.filterUnread ? 1 : Math.max(1, Math.ceil(total / 30));
+      const totalPages = Math.max(1, Math.ceil(total / 30));
       if (pager) {
         pager.innerHTML = totalPages > 1
           ? `

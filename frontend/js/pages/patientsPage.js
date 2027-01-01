@@ -18,10 +18,10 @@ export const patientsPage = {
         <div class="skeleton-dose-card skeleton-shimmer" style="height:170px;"></div>
       </div>
 
-      <div class="modal-backdrop" id="patients-accept-modal">
+      <div class="modal-backdrop" id="patients-accept-modal" role="dialog" aria-modal="true" aria-labelledby="pt-accept-modal-title">
         <div class="modal-content" style="max-width:440px;">
           <div class="modal-header">
-            <h3>Accept Patient Invitation</h3>
+            <h3 id="pt-accept-modal-title">Accept Patient Invitation</h3>
             <button type="button" class="btn-icon" id="btn-close-pt-accept" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="patients-accept-form">
@@ -55,6 +55,8 @@ export const patientsPage = {
 
     document.getElementById('patients-accept-form')?.addEventListener('submit', async e => {
       e.preventDefault();
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       try {
         await api.post('/caretakers/accept', { inviteToken: document.getElementById('pt-accept-token').value.trim() });
         window.app.showToast('Patient linked successfully.', 'success');
@@ -62,6 +64,8 @@ export const patientsPage = {
         await this.loadData();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 

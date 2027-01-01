@@ -217,6 +217,10 @@ export const dashboardPage = {
         const el = document.getElementById(id);
         if (el) el.textContent = '0';
       });
+      const adh = document.getElementById('stat-adherence');
+      if (adh) adh.textContent = '—';
+      const adhFoot = document.getElementById('stat-adherence-footer');
+      if (adhFoot) adhFoot.textContent = 'Select a patient';
       const bar = document.getElementById('progress-bar-inner');
       if (bar) bar.style.width = '0%';
       const prog = document.getElementById('progress-text');

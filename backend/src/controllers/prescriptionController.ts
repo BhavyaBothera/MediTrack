@@ -3,7 +3,7 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { prescriptionService } from '../services/prescriptionService';
 import { authorizePatientAccess } from '../middleware/rbac';
 import { supabaseAdmin } from '../config/supabase';
-import { DATE_YYYYMMDD_REGEX, isValidUuid } from '../utils/validation';
+import { DATE_YYYYMMDD_REGEX, isValidUuid, updatePrescriptionSchema } from '../utils/validation';
 
 export class PrescriptionController {
   /**
@@ -42,7 +42,14 @@ export class PrescriptionController {
         return;
       }
 
+      const doctorId = req.body.doctorId ? String(req.body.doctorId).trim() : null;
+      if (doctorId && !isValidUuid(doctorId)) {
+        res.status(400).json({ success: false, error: 'Invalid doctorId format' });
+        return;
+      }
+
       const pres = await prescriptionService.createPrescription(req.user!.id, req.file, {
+        doctorId,
         doctorName: req.body.doctorName,
         prescriptionDate,
         validUntil,
@@ -97,6 +104,36 @@ export class PrescriptionController {
 
       const signedUrl = await prescriptionService.getSecureViewUrl(pres.file_url, pres.patient_id);
       res.json({ success: true, signedUrl, expiresInSeconds: 300 });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
+    }
+  }
+
+  async update(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: 'Invalid prescription ID format' });
+        return;
+      }
+
+      const parsed = updatePrescriptionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: parsed.error.errors.map(e => ({ field: e.path.join('.'), message: e.message })),
+        });
+        return;
+      }
+
+      if (Object.keys(parsed.data).length === 0) {
+        res.status(400).json({ success: false, error: 'No updatable prescription fields provided' });
+        return;
+      }
+
+      const updated = await prescriptionService.updatePrescription(id, req.user!.id, parsed.data);
+      res.json({ success: true, prescription: updated });
     } catch (err: any) {
       res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }

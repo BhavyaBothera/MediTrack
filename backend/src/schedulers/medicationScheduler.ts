@@ -69,6 +69,14 @@ export class MedicationScheduler {
       console.log('[Scheduler] Running daily dose generation job...');
       try {
         await this.schedService.generateDailyDosesForAllPatients();
+        if (String(process.env.RATE_LIMIT_STORE || 'memory').trim().toLowerCase() === 'postgres') {
+          const { error: cleanupErr } = await this.client.rpc('cleanup_expired_rate_limit_buckets', {
+            p_max_rows: 1000,
+          });
+          if (cleanupErr && cleanupErr.code !== 'PGRST202') {
+            console.warn('[Scheduler] Rate-limit bucket cleanup warning:', cleanupErr.message);
+          }
+        }
       } catch (err: any) {
         console.error('[Scheduler] Error generating daily doses:', err.message);
       }

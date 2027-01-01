@@ -130,6 +130,15 @@ export class PostgresRateLimitStore implements IRateLimitStore {
       resetTime: Number(row?.reset_at_ms ?? Date.now() + windowMs),
     };
   }
+
+  async cleanup(maxRows = 1000): Promise<void> {
+    const { error } = await this.client.rpc('cleanup_expired_rate_limit_buckets', {
+      p_max_rows: maxRows,
+    });
+    if (error && error.code !== 'PGRST202') {
+      console.warn('[PostgresRateLimitStore] Cleanup warning:', error.message);
+    }
+  }
 }
 
 function createConfiguredStore(): IRateLimitStore {

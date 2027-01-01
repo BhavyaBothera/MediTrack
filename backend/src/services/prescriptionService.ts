@@ -41,6 +41,7 @@ export class PrescriptionService {
     patientId: string,
     file: Express.Multer.File,
     metadata: {
+      doctorId?: string | null;
       doctorName?: string;
       prescriptionDate?: string;
       validUntil?: string;
@@ -59,6 +60,33 @@ export class PrescriptionService {
       const err: any = new Error('File content does not match the declared PDF/image file type.');
       err.statusCode = 400;
       throw err;
+    }
+
+    const effectiveDate = metadata.prescriptionDate || new Date().toISOString().split('T')[0];
+    if (metadata.validUntil && metadata.validUntil.trim() && metadata.validUntil.trim() < effectiveDate) {
+      const err: any = new Error('Valid-until date cannot be earlier than prescription date.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let resolvedDoctorId: string | null = null;
+    let resolvedDoctorName: string | null = metadata.doctorName?.trim() || null;
+    if (metadata.doctorId) {
+      const { data: doc, error: docErr } = await supabaseAdmin
+        .from('doctors')
+        .select('id, patient_id, name')
+        .eq('id', metadata.doctorId)
+        .maybeSingle();
+
+      if (docErr || !doc || doc.patient_id !== patientId) {
+        const err: any = new Error('Referenced doctor was not found for this patient.');
+        err.statusCode = 403;
+        throw err;
+      }
+      resolvedDoctorId = doc.id;
+      if (!resolvedDoctorName) {
+        resolvedDoctorName = doc.name;
+      }
     }
 
     const displayName = path.basename(file.originalname || `prescription${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
@@ -87,8 +115,9 @@ export class PrescriptionService {
       .from('prescriptions')
       .insert({
         patient_id: patientId,
-        doctor_name: metadata.doctorName?.trim() || null,
-        prescription_date: metadata.prescriptionDate || new Date().toISOString().split('T')[0],
+        doctor_id: resolvedDoctorId,
+        doctor_name: resolvedDoctorName,
+        prescription_date: effectiveDate,
         valid_until: metadata.validUntil?.trim() || null,
         diagnosis: metadata.diagnosis?.trim() || null,
         file_url: uploadData.path,
@@ -100,7 +129,9 @@ export class PrescriptionService {
         ocr_data: ocrResult.suggestions,
         status: 'active',
       })
-      .select('*')
+      .select(
+        'id, patient_id, doctor_id, doctor_name, prescription_date, valid_until, diagnosis, file_name, file_type, file_size, notes, ocr_extracted_text, ocr_data, status, revoked_at, revoked_reason, created_at, updated_at, doctors (id, name, specialization, clinic_hospital, phone, email)'
+      )
       .single();
 
     if (presError || !pres) {
@@ -109,7 +140,7 @@ export class PrescriptionService {
       throw new Error(`Failed to save prescription record: ${presError?.message || 'Unknown error'}`);
     }
 
-    return pres;
+    return pres as unknown as Prescription;
   }
 
   /**
@@ -144,13 +175,59 @@ export class PrescriptionService {
     const { data, error } = await supabaseAdmin
       .from('prescriptions')
       .select(
-        'id, patient_id, doctor_id, doctor_name, prescription_date, valid_until, diagnosis, file_name, file_type, file_size, notes, ocr_extracted_text, ocr_data, status, revoked_at, revoked_reason, created_at, updated_at, prescription_revisions (id, revision_number, change_summary, updated_by, created_at)'
+        'id, patient_id, doctor_id, doctor_name, prescription_date, valid_until, diagnosis, file_name, file_type, file_size, notes, ocr_extracted_text, ocr_data, status, revoked_at, revoked_reason, created_at, updated_at, doctors (id, name, specialization, clinic_hospital, phone, email), prescription_revisions (id, revision_number, change_summary, updated_by, created_at)'
       )
       .eq('patient_id', patientId)
       .order('prescription_date', { ascending: false });
 
     if (error) throw error;
     return data || [];
+  }
+
+  /**
+   * Atomically updates prescription metadata and appends a revision entry via
+   * `update_prescription_atomic` (migration 011). Patient-only; fails closed if unavailable.
+   */
+  async updatePrescription(
+    prescriptionId: string,
+    patientId: string,
+    updates: {
+      doctor_id?: string | null;
+      doctor_name?: string | null;
+      prescription_date?: string;
+      valid_until?: string | null;
+      diagnosis?: string | null;
+      notes?: string | null;
+      change_summary?: string;
+    }
+  ): Promise<any> {
+    const { data, error } = await supabaseAdmin.rpc('update_prescription_atomic', {
+      p_prescription_id: prescriptionId,
+      p_patient_id: patientId,
+      p_updates: updates,
+    });
+
+    if (error || !data) {
+      const msg = String(error?.message || 'Failed to update prescription');
+      const err: any = new Error(msg);
+      if (error?.code === 'PGRST202' || msg.includes('update_prescription_atomic')) {
+        err.message =
+          'Transactional prescription update RPC "update_prescription_atomic" is unavailable until migration 011 is applied.';
+        err.statusCode = 503;
+      } else if (error?.code === 'P0002') {
+        err.message = 'Prescription not found';
+        err.statusCode = 404;
+      } else if (error?.code === '42501') {
+        err.statusCode = 403;
+      } else if (error?.code === '22023') {
+        err.statusCode = 400;
+      } else {
+        err.statusCode = 500;
+      }
+      throw err;
+    }
+
+    return Array.isArray(data) ? data[0] : data;
   }
 
   /**

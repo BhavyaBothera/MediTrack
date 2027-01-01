@@ -39,8 +39,11 @@ export class CaretakerController {
       res.status(201).json({ success: true, invitation: rel });
     } catch (err: any) {
       const status =
-        err instanceof UntrustedSyntheticControlError ||
-        /yourself|already|pending/i.test(err?.message || '')
+        err instanceof UntrustedSyntheticControlError
+          ? 400
+          : err?.statusCode
+          ? err.statusCode
+          : /yourself|already|pending/i.test(err?.message || '')
           ? 400
           : 500;
       res.status(status).json({ success: false, error: err.message });

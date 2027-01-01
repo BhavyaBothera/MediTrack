@@ -91,7 +91,7 @@ export const inventoryPage = {
         </div>
       </div>
 
-      <div class="modal-backdrop" id="stock-modal">
+      <div class="modal-backdrop" id="stock-modal" role="dialog" aria-modal="true" aria-labelledby="stock-modal-title">
         <div class="modal-content" style="max-width:460px;">
           <div class="modal-header">
             <h3 id="stock-modal-title">Refill Stock</h3>
@@ -102,20 +102,20 @@ export const inventoryPage = {
               <input type="hidden" id="stock-med-id" />
               <input type="hidden" id="stock-mode" value="refill" />
               <div class="form-group">
-                <label class="form-label">Medicine</label>
+                <label class="form-label" for="stock-med-name">Medicine</label>
                 <input type="text" id="stock-med-name" class="form-control" readonly />
               </div>
               <div class="form-group">
-                <label class="form-label" id="stock-qty-label">Quantity to Add *</label>
+                <label class="form-label" id="stock-qty-label" for="stock-qty">Quantity to Add *</label>
                 <input type="number" id="stock-qty" class="form-control" step="1" required />
                 <span class="form-hint" id="stock-qty-hint">Enter a positive number of units purchased.</span>
               </div>
               <div class="form-group">
-                <label class="form-label">Low-Stock Threshold (Optional)</label>
+                <label class="form-label" for="stock-threshold">Low-Stock Threshold (Optional)</label>
                 <input type="number" id="stock-threshold" class="form-control" min="0" placeholder="Leave unchanged" />
               </div>
               <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">Reference Note</label>
+                <label class="form-label" for="stock-note">Reference Note</label>
                 <input type="text" id="stock-note" class="form-control" placeholder="e.g. Pharmacy refill receipt #104" />
               </div>
             </div>
@@ -134,9 +134,13 @@ export const inventoryPage = {
     const closeModal = () => modal?.classList.remove('active');
     document.getElementById('btn-close-stock-modal')?.addEventListener('click', closeModal);
     document.getElementById('btn-cancel-stock')?.addEventListener('click', closeModal);
+    modal?.addEventListener('click', e => {
+      if (e.target === modal) closeModal();
+    });
 
     document.getElementById('stock-form')?.addEventListener('submit', async e => {
       e.preventDefault();
+      const submitBtn = document.getElementById('btn-submit-stock');
       const mode = document.getElementById('stock-mode').value;
       const medicineId = document.getElementById('stock-med-id').value;
       const qty = Number(document.getElementById('stock-qty').value);
@@ -144,6 +148,7 @@ export const inventoryPage = {
       const rawThreshold = document.getElementById('stock-threshold').value;
       const patientId = api.getActivePatientId();
 
+      if (submitBtn) submitBtn.disabled = true;
       try {
         if (mode === 'refill') {
           await api.post('/inventory/refill', {
@@ -168,6 +173,8 @@ export const inventoryPage = {
         await this.loadInventory();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -181,7 +188,11 @@ export const inventoryPage = {
     if (!tableBody || !txBody) return;
 
     if (!patientId) {
-      tableBody.innerHTML = `<tr><td colspan="7">${renderEmptyState({ iconName: 'users', title: 'No Patient Selected', description: 'Select a patient account to manage inventory.' })}</td></tr>`;
+      document.getElementById('inv-stat-total').textContent = '0';
+      document.getElementById('inv-stat-low').textContent = '0';
+      document.getElementById('inv-stat-out').textContent = '0';
+      tableBody.innerHTML = `<tr><td colspan="7">${renderEmptyState({ iconName: 'users', title: 'No Patient Selected', description: 'Select a patient account to manage inventory.', actionsHtml: '<a href="#patients" class="btn btn-primary btn-sm">Open Patients</a>' })}</td></tr>`;
+      txBody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:var(--text-muted);">No patient selected.</td></tr>`;
       return;
     }
 

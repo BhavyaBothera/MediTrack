@@ -24,7 +24,7 @@ export class AnalyticsController {
       const metrics = await analyticsService.getAdherenceAnalytics(patientId, days);
       res.json({ success: true, metrics });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   }
 
@@ -38,7 +38,7 @@ export class AnalyticsController {
       const delivery = await analyticsService.getDeliveryAnalytics(patientId);
       res.json({ success: true, delivery });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   }
 
@@ -56,7 +56,7 @@ export class AnalyticsController {
       res.setHeader('Content-Disposition', `attachment; filename="meditrack_adherence_${safeId}_${days}days.csv"`);
       res.status(200).send(csv);
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   }
 
@@ -81,7 +81,7 @@ export class AnalyticsController {
       res.setHeader('Content-Disposition', `attachment; filename="meditrack_report_${days}days.pdf"`);
       res.status(200).send(pdfBuffer);
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   }
 }

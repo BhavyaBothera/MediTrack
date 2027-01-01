@@ -28,10 +28,10 @@ export const caretakersPage = {
       </div>
 
       <!-- Invite Modal -->
-      <div class="modal-backdrop" id="invite-modal">
+      <div class="modal-backdrop" id="invite-modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
         <div class="modal-content" style="max-width:560px;">
           <div class="modal-header">
-            <h3>Invite Caretaker</h3>
+            <h3 id="invite-modal-title">Invite Caretaker</h3>
             <button type="button" class="btn-icon" id="btn-close-invite-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="invite-form">
@@ -81,10 +81,10 @@ export const caretakersPage = {
       </div>
 
       <!-- Edit Permissions Modal -->
-      <div class="modal-backdrop" id="edit-perm-modal">
+      <div class="modal-backdrop" id="edit-perm-modal" role="dialog" aria-modal="true" aria-labelledby="edit-perm-modal-title">
         <div class="modal-content" style="max-width:480px;">
           <div class="modal-header">
-            <h3>Update Caretaker Permissions</h3>
+            <h3 id="edit-perm-modal-title">Update Caretaker Permissions</h3>
             <button type="button" class="btn-icon" id="btn-close-perm-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="edit-perm-form">
@@ -114,10 +114,10 @@ export const caretakersPage = {
       </div>
 
       <!-- Accept Token Modal -->
-      <div class="modal-backdrop" id="accept-modal">
+      <div class="modal-backdrop" id="accept-modal" role="dialog" aria-modal="true" aria-labelledby="accept-modal-title">
         <div class="modal-content" style="max-width:440px;">
           <div class="modal-header">
-            <h3>Accept Invitation</h3>
+            <h3 id="accept-modal-title">Accept Invitation</h3>
             <button type="button" class="btn-icon" id="btn-close-accept-modal" aria-label="Close">${icon('x', 16)}</button>
           </div>
           <form id="accept-form">
@@ -186,6 +186,8 @@ export const caretakersPage = {
 
     document.getElementById('invite-form')?.addEventListener('submit', async e => {
       e.preventDefault();
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       try {
         await api.post('/caretakers/invite', {
           inviteEmail: document.getElementById('form-c-email').value.trim(),
@@ -202,12 +204,16 @@ export const caretakersPage = {
         await this.loadCaretakers();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
     document.getElementById('edit-perm-form')?.addEventListener('submit', async e => {
       e.preventDefault();
       const id = document.getElementById('edit-perm-rel-id').value;
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       try {
         await api.patch(`/caretakers/${id}/permissions`, {
           permissionLevel: document.getElementById('edit-perm-level').value,
@@ -221,12 +227,16 @@ export const caretakersPage = {
         await this.loadCaretakers();
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
     document.getElementById('accept-form')?.addEventListener('submit', async e => {
       e.preventDefault();
       const inviteToken = document.getElementById('accept-token-input').value.trim();
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       try {
         await api.post('/caretakers/accept', { inviteToken });
         window.app.showToast('Invitation accepted. Patient linked.', 'success');
@@ -234,6 +244,8 @@ export const caretakersPage = {
         window.location.hash = '#patients';
       } catch (err) {
         window.app.showToast(err.message, 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
